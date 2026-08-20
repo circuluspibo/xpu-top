@@ -1,0 +1,29 @@
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   Copyright 2026 Circulus Inc
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+
+   -------------------------------------------------------------------------
+   NOTE BEFORE PUBLISHING
+   -------------------------------------------------------------------------
+   This file currently contains only the standard Apache-2.0 *notice*.
+   Replace everything above with the full, verbatim Apache License 2.0 text
+   from https://www.apache.org/licenses/LICENSE-2.0.txt before pushing the
+   repository public.  GitHub only detects the license correctly when the
+   complete text is present.
+
+       curl -sL https://www.apache.org/licenses/LICENSE-2.0.txt -o LICENSE
+       # then re-add the copyright line above the license body
