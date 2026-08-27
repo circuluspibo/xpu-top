@@ -1,6 +1,6 @@
 <div align="center">
 
-![XPU-TOP](docs/images/hero.png)
+![XPU-TOP](images/hero.png)
 
 # XPU-TOP
 
@@ -27,7 +27,7 @@ of the Intel platform.
 
 Watching it work was another story:
 
-![Tool fragmentation](docs/images/tool-fragmentation.png)
+![Tool fragmentation](images/tool-fragmentation.png)
 
 - `top` / `htop` — CPU only, and blind to P-core vs E-core scheduling
 - `intel_gpu_top` — GPU engines only, Linux only
@@ -71,7 +71,7 @@ No package manager, no submodules, no SDK. One `.cpp` file, C++17, ~3,300 lines.
 
 ## What it looks like
 
-![Terminal output](docs/images/terminal.png)
+![Terminal output](images/terminal.png)
 
 ```
 +---------------------------------------------------------------------------------------------+
@@ -100,8 +100,8 @@ No package manager, no submodules, no SDK. One `.cpp` file, C++17, ~3,300 lines.
 +---------------------------------------------+-----------------------+-----------------------+
 ```
 
-Full sample: [`docs/sample-output.txt`](docs/sample-output.txt) ·
-with `-d`: [`docs/sample-output-detail.txt`](docs/sample-output-detail.txt)
+Full sample: [`docs/sample-output.txt`](sample-output.txt) ·
+with `-d`: [`docs/sample-output-detail.txt`](sample-output-detail.txt)
 
 ---
 
@@ -165,7 +165,7 @@ Windows, so every Core, Core Ultra, Xeon, Ryzen, Threadripper and EPYC reports c
 
 ### AMD example
 
-![AMD output](docs/images/terminal-amd.png)
+![AMD output](images/terminal-amd.png)
 
 ```
 +---------------------------------------------------------------------------------------------+
@@ -191,7 +191,7 @@ Windows, so every Core, Core Ultra, Xeon, Ryzen, Threadripper and EPYC reports c
 +---------------------------------------------+-----------------------+-----------------------+
 ```
 
-Full sample: [`docs/sample-output-amd.txt`](docs/sample-output-amd.txt)
+Full sample: [`docs/sample-output-amd.txt`](sample-output-amd.txt)
 
 On AMD the `amdgpu` driver is unusually generous: `gpu_busy_percent`, VRAM, clocks, power,
 power cap, per-sensor temperatures and fan RPM are **all world-readable** — no root needed
@@ -274,7 +274,7 @@ On a DGX Spark the memory row is the system pool, shared with the CPU:
 | GPU0     unified memory: shared with the CPU                                                |
 ```
 
-Full sample: [`docs/sample-output-nvidia.txt`](docs/sample-output-nvidia.txt)
+Full sample: [`docs/sample-output-nvidia.txt`](sample-output-nvidia.txt)
 
 `Mem Tot` is the unified 128 GB pool, not a framebuffer — GB10 has none, which is exactly
 why `nvidia-smi` prints `Memory-Usage: Not Supported` there. The GPU and the CPU share that
@@ -289,7 +289,7 @@ the rails.
 
 ## What you can monitor
 
-![What you can monitor](docs/images/capabilities.png)
+![What you can monitor](images/capabilities.png)
 
 | | CPU | Integrated graphics | Discrete GPU | NVIDIA GPU | NPU |
 |---|:--:|:--:|:--:|:--:|:--:|
@@ -317,7 +317,7 @@ number you can't.
 
 ## Logging a run
 
-![CSV and JSON output](docs/images/output-formats.png)
+![CSV and JSON output](images/output-formats.png)
 
 A live table is for you. A benchmark needs a file.
 
@@ -341,7 +341,7 @@ Samples: [`docs/sample.csv`](docs/sample.csv) · [`docs/sample.json`](docs/sampl
 
 ### Hybrid CPU awareness
 
-![Hybrid cores](docs/images/hybrid-cores.png)
+![Hybrid cores](images/hybrid-cores.png)
 
 P-cores, E-cores and the low-power E-core island are read from the kernel, never guessed:
 `/sys/devices/cpu_core/cpus` and `cpu_atom/cpus` on Linux, `EfficiencyClass` on Windows.
@@ -433,7 +433,7 @@ Not needed to use the tool — this is for anyone who wants to verify the number
 approach. Everything is read from interfaces the OS already ships: no vendor SDK, no
 `intel_gpu_top`, no `xpu-smi`, no Level Zero runtime.
 
-![Data sources](docs/images/architecture.png)
+![Data sources](images/architecture.png)
 
 | Metric | Linux | Windows 10 / 11 |
 |---|---|---|
@@ -587,7 +587,7 @@ engines, RAPL power domains, NPU nodes, NVIDIA fan and memory clock, Jetson powe
 
 ## About Circulus
 
-<img src="docs/images/linkedin-card.png" width="420" align="right" alt="XPU-TOP" />
+<img src="images/linkedin-card.png" width="420" align="right" alt="XPU-TOP" />
 
 [**Circulus**](https://circul.us) builds the brain of robots — on-device AI stacks that let
 machines see, hear and decide without a cloud round-trip.
