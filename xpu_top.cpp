@@ -1,5 +1,5 @@
 // ============================================================================
-//  xpu-top  -  Unified CPU / GPU / NPU monitor for Intel platforms
+//  xpu-top  -  Unified CPU / GPU / NPU monitor for Intel, AMD and NVIDIA
 //
 //  Copyright 2026 Circulus Inc
 //  Licensed under the Apache License, Version 2.0.  See LICENSE for details.
@@ -34,7 +34,20 @@
 //    GPU temp      .../device/hwmon/hwmon*/temp*_input
 //    NPU           /sys/class/accel/accel*/  (ivpu driver, kernel 6.10+)
 //                  util from npu_busy_time_us delta; clock/power via hwmon when present
-//    Device names  /usr/share/hwdata/pci.ids  or  /usr/share/misc/pci.ids (optional)
+//    Device names  /usr/share/hwdata/pci.ids  or  /usr/share/misc/pci.ids (optional),
+//                  with a compiled-in table as the fallback
+//
+//  NVIDIA (Linux and Windows):
+//    Everything     NVML, dlopen'd at run time - GeForce, RTX PRO, datacenter,
+//                   DGX Spark (GB10) and Jetson Thor.  Never linked.
+//
+//  Jetson Orin (aarch64, no NVML):
+//    GPU util       /sys/class/devfreq/<gpu>/device/load        (PER-MILLE)
+//    GPU clock      /sys/class/devfreq/<gpu>/{cur,max}_freq     (Hz)
+//    Power rails    INA3221 mV x mA, or INA238 power1_input     (microwatts)
+//
+//  Grace (aarch64 server):
+//    CPU power      hwmon power1_average from the ACPI power meter (microwatts)
 //
 //  Windows (validated design for Windows 10 22H2 / Windows 11):
 //    CPU util      PDH  \Processor Information(*)\% Processor Utility
@@ -49,8 +62,9 @@
 //    GPU util      PDH  \GPU Engine(*)\Utilization Percentage, grouped by LUID,
 //                  summed per engine type, device util = max over engine types
 //    GPU memory    PDH  \GPU Adapter Memory(*)\Dedicated Usage / Shared Usage
-//    GPU clock     N/A  - Windows exposes no public per-adapter clock counter
-//    GPU power     N/A  - no public counter
+//    GPU clock     D3DKMT NODEPERFDATA; NVML on NVIDIA
+//    GPU power     N/A on Intel and AMD - no public counter.  NVML supplies real
+//                  watts and the enforced cap on NVIDIA.
 //    NPU           LUIDs seen in \GPU Engine that do not belong to any DXGI
 //                  adapter are MCDM compute-only devices (= the NPU).  The
 //                  friendly name comes from the Compute Accelerator device class
@@ -63,9 +77,22 @@
 //  Build: ./build.sh   (Linux)   |   build.bat   (Windows)
 // ============================================================================
 
-#define XPU_TOP_VERSION   "0.2.0"
+#define XPU_TOP_VERSION   "0.6.0"
 #define XPU_TOP_NAME      "XPU-TOP"
 #define XPU_TOP_COPYRIGHT "Copyright 2026 Circulus Inc"
+
+// Architecture switch.  CPUID is x86-only; DGX Spark (GB10) and Jetson Thor
+// are aarch64, so every CPUID-derived path has to compile out cleanly there.
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+  #define XPU_X86 1
+#else
+  #define XPU_X86 0
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm__)
+  #define XPU_ARM 1
+#else
+  #define XPU_ARM 0
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -96,6 +123,13 @@
   #include <dxgi.h>
   #include <initguid.h>
   #include <io.h>
+  #if XPU_X86
+    #ifdef _MSC_VER
+      #include <intrin.h>
+    #else
+      #include <cpuid.h>
+    #endif
+  #endif
   #ifdef _MSC_VER
     #pragma comment(lib, "pdh.lib")
     #pragma comment(lib, "dxgi.lib")
@@ -115,6 +149,11 @@
   #include <sys/ioctl.h>
   #include <sys/syscall.h>
   #include <linux/perf_event.h>
+  #include <sched.h>
+  #include <dlfcn.h>
+  #if XPU_X86
+    #include <cpuid.h>
+  #endif
   #define IS_WINDOWS 0
 #endif
 
@@ -236,6 +275,10 @@ struct StackVersions {
     string level_zero_gpu;    // compute-runtime backend
     string level_zero_npu;    // NPU backend
     string wddm;              // Windows display driver model, e.g. "3.2"
+    string cuda;              // CUDA driver version reported by NVML, e.g. "13.0"
+    string nvml;              // NVML library version
+    string rocm;              // ROCm release, e.g. "6.4.1" - the AMD counterpart
+    string gpu_vendor;        // "intel" | "amd" | "nvidia" - picks the runtime label
 
     bool any_gpu() const { return !gpu_driver.empty() || !gpu_firmware.empty(); }
     bool any_npu() const { return !npu_driver.empty() || !npu_firmware.empty(); }
@@ -274,6 +317,84 @@ static string trim(const string& s) {
     return s.substr(a, b - a + 1);
 }
 
+// ---------------------------------------------------------- CPUID ----------
+#if XPU_X86
+static bool cpuid_at(uint32_t leaf, uint32_t sub, uint32_t r[4]) {
+#if defined(_MSC_VER)
+    int regs[4];
+    __cpuidex(regs, (int)leaf, (int)sub);
+    r[0]=(uint32_t)regs[0]; r[1]=(uint32_t)regs[1]; r[2]=(uint32_t)regs[2]; r[3]=(uint32_t)regs[3];
+    return true;
+#else
+    return __get_cpuid_count(leaf, sub, &r[0], &r[1], &r[2], &r[3]) != 0;
+#endif
+}
+
+static bool cpu_is_amd() {
+    uint32_t r[4];
+    if (!cpuid_at(0, 0, r)) return false;
+    char v[13] = {0};
+    memcpy(v + 0, &r[1], 4); memcpy(v + 4, &r[3], 4); memcpy(v + 8, &r[2], 4);
+    return strcmp(v, "AuthenticAMD") == 0 || strcmp(v, "HygonGenuine") == 0;
+}
+#endif  // XPU_X86
+
+// Runs fn pinned to one logical CPU, then restores the previous affinity.
+template <typename F>
+static bool with_cpu_pinned(int cpu, F fn) {
+#if IS_WINDOWS
+    HANDLE th = GetCurrentThread();
+    if (cpu >= 64) return false;                 // single processor group only
+    DWORD_PTR prev = SetThreadAffinityMask(th, (DWORD_PTR)1 << cpu);
+    if (!prev) return false;
+    fn();
+    SetThreadAffinityMask(th, prev);
+    return true;
+#else
+    cpu_set_t oldset, one;
+    if (sched_getaffinity(0, sizeof(oldset), &oldset) != 0) return false;
+    CPU_ZERO(&one);
+    CPU_SET(cpu, &one);
+    if (sched_setaffinity(0, sizeof(one), &one) != 0) return false;   // cpuset/container
+    fn();
+    sched_setaffinity(0, sizeof(oldset), &oldset);
+    return true;
+#endif
+}
+
+// AMD heterogeneous topology, CPUID leaf 0x80000026 (Zen 5 / Ryzen AI 300).
+// This is exactly what arch/x86/kernel/cpu/topology_amd.c reads:
+//   EAX bit 30      -> heterogeneous cores present
+//   EBX[31:28]      -> 0 performance, 1 efficiency (Zen*c dense), 2 low power
+// Linux exposes it only through root-only debugfs, so CPUID is the real
+// interface.  Returns an empty vector on homogeneous parts.
+#if !XPU_X86
+static vector<string> detect_core_types_amd(int) { return {}; }   // no CPUID off x86
+#else
+static vector<string> detect_core_types_amd(int ncpu) {
+    if (!cpu_is_amd() || ncpu <= 0) return {};
+    uint32_t r[4];
+    if (!cpuid_at(0x80000000, 0, r) || r[0] < 0x80000026) return {};
+    if (!cpuid_at(0x80000026, 0, r)) return {};
+    if (!(r[0] & (1u << 30))) return {};        // homogeneous: nothing to split
+
+    vector<string> types((size_t)ncpu);
+    set<int> seen;
+    for (int i = 0; i < ncpu; i++) {
+        uint32_t t = 0xFFFFFFFFu;
+        with_cpu_pinned(i, [&]() {
+            uint32_t q[4];
+            if (cpuid_at(0x80000026, 0, q)) t = q[1] >> 28;
+        });
+        if (t == 0)      { types[(size_t)i] = "P";    seen.insert(0); }
+        else if (t == 1) { types[(size_t)i] = "E";    seen.insert(1); }
+        else if (t == 2) { types[(size_t)i] = "LP-E"; seen.insert(2); }
+    }
+    if (seen.size() < 2) return {};             // every core the same class
+    return types;
+}
+#endif  // XPU_X86
+
 // Strips vendor decorations so long product names fit the device column.
 static string tidy_name(string s) {
     static const char* drop[] = { "(R)", "(TM)", "(r)", "(tm)", " CPU", " Processor",
@@ -291,6 +412,35 @@ static string tidy_name(string s) {
         else { o += c; sp = false; }
     }
     return trim(o);
+}
+
+// CPU model strings carry two suffixes that AMD uses and Intel does not, and
+// both push the name past the 34-column name field - which then forces the
+// Name column, where the surplus would have to be elided.
+// Neither suffix carries information the table is not already showing:
+//   " w/ Radeon 890M"   - the integrated GPU, which has its own GPU row
+//   " with Radeon Graphics" - the same thing, as older APUs spell it
+//   " 16-Core"          - the core count, which the core grid states exactly
+// Dropping them makes AMD names read like Intel ones and fit on one line.
+static string tidy_cpu_name(string s) {
+    s = tidy_name(s);
+    for (const char* suf : { " w/ ", " with Radeon" }) {
+        size_t w = s.find(suf);
+        if (w != string::npos) { s.erase(w); break; }
+    }
+    // Trailing "<n>-Core" / "<n>-Cores", case-insensitive, digits before it.
+    string low = s;
+    for (auto& c : low) c = (char)tolower((unsigned char)c);
+    for (const char* suf : { "-cores", "-core" }) {
+        size_t p = low.rfind(suf);
+        if (p == string::npos || p + strlen(suf) != low.size()) continue;
+        size_t d = p;
+        while (d > 0 && isdigit((unsigned char)low[d - 1])) d--;
+        if (d == p || d == 0 || low[d - 1] != ' ') continue;   // needs " <digits>-Core"
+        s.erase(d - 1);
+        break;
+    }
+    return trim(s);
 }
 
 // Pad right / truncate to exactly w characters.
@@ -375,24 +525,38 @@ static string iso_timestamp() {
 //  POSIX filesystem helpers
 // ============================================================================
 #if !IS_WINDOWS
-static bool dir_exists(const string& p) {
+// Every sysfs read in the Linux backend funnels through the five helpers below,
+// so re-rooting them is enough to replay a captured /sys tree from another
+// machine.  Compiled in only under -DXPU_TEST_ROOT, which the shipped build
+// never sets: the release binary reads absolute paths and nothing else.
+#ifdef XPU_TEST_ROOT
+static string xr(const string& p) {
+    const char* r = getenv("XPU_SYSFS_ROOT");
+    return (r && *r && p.size() && p[0] == '/') ? string(r) + p : p;
+}
+#else
+static inline const string& xr(const string& p) { return p; }
+#endif
+
+static bool dir_exists(const string& p_) {
+    const string p = xr(p_);
     DIR* d = opendir(p.c_str());
     if (d) { closedir(d); return true; }
     return false;
 }
 static bool file_exists(const string& p) {
-    ifstream f(p);
+    ifstream f(xr(p));
     return (bool)f;
 }
 static bool rd_str(const string& path, string& out) {
-    ifstream f(path);
+    ifstream f(xr(path));
     if (!f) return false;
     if (!getline(f, out)) return false;
     out = trim(out);
     return true;
 }
 static bool rd_ll(const string& path, long long& out) {
-    ifstream f(path);
+    ifstream f(xr(path));
     if (!f) return false;
     f >> out;
     return !f.fail();
@@ -403,7 +567,8 @@ static bool rd_opt_ll(const string& path, Opt& o, double scale = 1.0) {
     o.set((double)v * scale);
     return true;
 }
-static vector<string> list_dir(const string& path) {
+static vector<string> list_dir(const string& path_) {
+    const string path = xr(path_);
     vector<string> out;
     DIR* d = opendir(path.c_str());
     if (!d) return out;
@@ -417,7 +582,8 @@ static vector<string> list_dir(const string& path) {
     sort(out.begin(), out.end());
     return out;
 }
-static string read_link_base(const string& path) {
+static string read_link_base(const string& path_) {
+    const string path = xr(path_);
     char buf[512];
     ssize_t n = readlink(path.c_str(), buf, sizeof(buf) - 1);
     if (n <= 0) return "";
@@ -524,6 +690,436 @@ static string hwmon_by_name(const vector<string>& names) {
     return "";
 }
 #endif // !IS_WINDOWS
+
+// ============================================================================
+// ============================================================================
+//                      NVIDIA BACKEND  (NVML, Linux + Windows)
+// ============================================================================
+// ============================================================================
+//
+// NVML is resolved at run time with dlopen/LoadLibrary and never linked, so the
+// binary keeps building and running on a machine with no NVIDIA driver at all -
+// exactly how ze_loader is treated for Intel.  The ABI below is transcribed
+// from nvml.h; nothing here needs the CUDA toolkit.
+//
+// Covers: GeForce, RTX/Quadro, datacenter (A/H/B-series), DGX Spark (GB10) and
+// Jetson Thor, which ships the open-RM driver and is an ordinary NVML device.
+// Jetson Orin has no NVML at all and is handled by the sysfs backend further
+// down.
+
+// The system RAM pool.  One implementation, used for the CPU row and for the
+// unified-memory GPUs (GB10, Jetson Thor, Jetson Orin) whose "VRAM" is this same
+// pool - so both rows are guaranteed to report the same number the same way.
+static void system_mem_mib(Opt& total, Opt& used) {
+    total.clear();
+    used.clear();
+#if IS_WINDOWS
+    MEMORYSTATUSEX m;
+    m.dwLength = sizeof(m);
+    if (!GlobalMemoryStatusEx(&m) || m.ullTotalPhys == 0) return;
+    double t = (double)m.ullTotalPhys / (1024.0 * 1024.0);
+    total.set(t);
+    used.set(t - (double)m.ullAvailPhys / (1024.0 * 1024.0));
+#else
+    ifstream f("/proc/meminfo");
+    string k, unit;
+    double v, t = -1, avail = -1;
+    while (f >> k >> v) {
+        getline(f, unit);
+        // MemAvailable, not MemFree: page cache and reclaimable slab are not
+        // "in use" by anything, and MemFree alone would overstate usage badly.
+        if      (k == "MemTotal:")     t = v / 1024.0;
+        else if (k == "MemAvailable:") avail = v / 1024.0;
+    }
+    if (t <= 0) return;
+    total.set(t);
+    if (avail >= 0) used.set(t - avail);
+#endif
+}
+
+typedef void* NvmlDevice;                      // opaque nvmlDevice_t
+#define NVML_OK                 0
+#define NVML_NOT_SUPPORTED      3
+#define NVML_NO_PERMISSION      4
+#define NVML_NAME_BUF           96             // NVML_DEVICE_NAME_V2_BUFFER_SIZE
+#define NVML_VER_BUF            80
+
+// NVML_STRUCT_VERSION(data, ver) == sizeof(struct) | (ver << 24)
+#define NVML_MEMORY_V2          0x02000028u    // sizeof(nvmlMemory_v2_t)      == 40
+#define NVML_TEMPERATURE_V1     0x0100000Cu    // sizeof(nvmlTemperature_v1_t) == 12
+
+struct NvmlMemoryV1 { unsigned long long total, free, used; };
+struct NvmlMemoryV2 {
+    unsigned int       version;
+    /* 4 bytes of implicit padding - do NOT pack this struct */
+    unsigned long long total, reserved, free, used;
+};
+struct NvmlTemperatureV1 { unsigned int version; int sensorType; int temperature; };
+struct NvmlUtilization   { unsigned int gpu, memory; };
+struct NvmlPciInfo {
+    char         busIdLegacy[16];
+    unsigned int domain, bus, device, pciDeviceId, pciSubSystemId;
+    char         busId[32];
+};
+enum { NVML_CLOCK_GRAPHICS = 0, NVML_CLOCK_SM = 1, NVML_CLOCK_MEM = 2 };
+
+struct NvmlLib {
+    bool ok = false;
+#if IS_WINDOWS
+    HMODULE h = nullptr;
+#else
+    void*   h = nullptr;
+#endif
+    int (*Init)(void) = nullptr;
+    int (*Shutdown)(void) = nullptr;
+    int (*DeviceGetCount)(unsigned int*) = nullptr;
+    int (*DeviceGetHandleByIndex)(unsigned int, NvmlDevice*) = nullptr;
+    int (*DeviceGetName)(NvmlDevice, char*, unsigned int) = nullptr;
+    int (*DeviceGetUtilizationRates)(NvmlDevice, NvmlUtilization*) = nullptr;
+    int (*DeviceGetMemoryInfo)(NvmlDevice, NvmlMemoryV1*) = nullptr;
+    int (*DeviceGetMemoryInfoV2)(NvmlDevice, NvmlMemoryV2*) = nullptr;
+    int (*DeviceGetTemperature)(NvmlDevice, int, unsigned int*) = nullptr;
+    int (*DeviceGetTemperatureV)(NvmlDevice, NvmlTemperatureV1*) = nullptr;
+    int (*DeviceGetPowerUsage)(NvmlDevice, unsigned int*) = nullptr;
+    int (*DeviceGetEnforcedPowerLimit)(NvmlDevice, unsigned int*) = nullptr;
+    int (*DeviceGetPowerManagementLimit)(NvmlDevice, unsigned int*) = nullptr;
+    int (*DeviceGetClockInfo)(NvmlDevice, int, unsigned int*) = nullptr;
+    int (*DeviceGetMaxClockInfo)(NvmlDevice, int, unsigned int*) = nullptr;
+    int (*DeviceGetFanSpeed)(NvmlDevice, unsigned int*) = nullptr;
+    int (*DeviceGetPciInfo)(NvmlDevice, NvmlPciInfo*) = nullptr;
+    int (*SystemGetDriverVersion)(char*, unsigned int) = nullptr;
+    int (*SystemGetNVMLVersion)(char*, unsigned int) = nullptr;
+    int (*SystemGetCudaDriverVersion)(int*) = nullptr;
+
+    void* raw(const char* n) {
+#if IS_WINDOWS
+        return h ? (void*)GetProcAddress(h, n) : nullptr;
+#else
+        return h ? dlsym(h, n) : nullptr;
+#endif
+    }
+    // Highest version first, walking down; NVIDIA never removes an old symbol.
+    void* sym(const char* a, const char* b = nullptr, const char* c = nullptr) {
+        void* p = raw(a);
+        if (!p && b) p = raw(b);
+        if (!p && c) p = raw(c);
+        return p;
+    }
+
+    bool load() {
+#if IS_WINDOWS
+        // System32 first; the LOAD_LIBRARY_SEARCH_SYSTEM32 flag keeps a stray
+        // nvml.dll in the working directory from being picked up.
+        h = LoadLibraryExA("nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!h) {
+            char pf[MAX_PATH] = {0};
+            if (GetEnvironmentVariableA("ProgramFiles", pf, MAX_PATH)) {
+                string p = string(pf) + "\\NVIDIA Corporation\\NVSMI\\nvml.dll";
+                h = LoadLibraryExA(p.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+            }
+        }
+#else
+        // The SONAME only.  Never the unsuffixed "libnvidia-ml.so": on a machine
+        // with the CUDA toolkit that name resolves to the stub in
+        // targets/<arch>/lib/stubs, which links but returns DRIVER_NOT_LOADED.
+        static const char* cands[] = {
+            "libnvidia-ml.so.1",
+            "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
+            "/usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1",   // DGX Spark, Jetson Thor
+            "/usr/lib64/libnvidia-ml.so.1",
+            "/usr/lib/nvidia/libnvidia-ml.so.1",
+        };
+        for (const char* c : cands) {
+            h = dlopen(c, RTLD_NOW | RTLD_LOCAL);
+            if (h) break;
+        }
+#endif
+        if (!h) return false;
+
+        *(void**)&Init                   = sym("nvmlInit_v2", "nvmlInit");
+        *(void**)&Shutdown               = sym("nvmlShutdown");
+        *(void**)&DeviceGetCount         = sym("nvmlDeviceGetCount_v2", "nvmlDeviceGetCount");
+        *(void**)&DeviceGetHandleByIndex = sym("nvmlDeviceGetHandleByIndex_v2",
+                                               "nvmlDeviceGetHandleByIndex");
+        if (!Init || !Shutdown || !DeviceGetCount || !DeviceGetHandleByIndex) {
+            unload();
+            return false;
+        }
+        *(void**)&DeviceGetName              = sym("nvmlDeviceGetName");
+        *(void**)&DeviceGetUtilizationRates  = sym("nvmlDeviceGetUtilizationRates");
+        *(void**)&DeviceGetMemoryInfo        = sym("nvmlDeviceGetMemoryInfo");
+        *(void**)&DeviceGetMemoryInfoV2      = sym("nvmlDeviceGetMemoryInfo_v2");
+        *(void**)&DeviceGetTemperature       = sym("nvmlDeviceGetTemperature");
+        *(void**)&DeviceGetTemperatureV      = sym("nvmlDeviceGetTemperatureV");
+        *(void**)&DeviceGetPowerUsage        = sym("nvmlDeviceGetPowerUsage");
+        *(void**)&DeviceGetEnforcedPowerLimit= sym("nvmlDeviceGetEnforcedPowerLimit");
+        *(void**)&DeviceGetPowerManagementLimit = sym("nvmlDeviceGetPowerManagementLimit");
+        *(void**)&DeviceGetClockInfo         = sym("nvmlDeviceGetClockInfo");
+        *(void**)&DeviceGetMaxClockInfo      = sym("nvmlDeviceGetMaxClockInfo");
+        *(void**)&DeviceGetFanSpeed          = sym("nvmlDeviceGetFanSpeed");
+        *(void**)&DeviceGetPciInfo           = sym("nvmlDeviceGetPciInfo_v3", "nvmlDeviceGetPciInfo_v2");
+        *(void**)&SystemGetDriverVersion     = sym("nvmlSystemGetDriverVersion");
+        *(void**)&SystemGetNVMLVersion       = sym("nvmlSystemGetNVMLVersion");
+        // The unversioned CUDA call never needs libcuda; _v2 can fail with
+        // LIBRARY_NOT_FOUND on a driver-only machine, so it is not used.
+        *(void**)&SystemGetCudaDriverVersion = sym("nvmlSystemGetCudaDriverVersion");
+
+        int rc = Init();
+        if (rc != NVML_OK) {
+            // Routine, not an error worth a message: the library can be present
+            // while the driver is not loaded, or the GPU is claimed by vfio.
+            unload();
+            return false;
+        }
+        ok = true;
+        return true;
+    }
+
+    NvmlLib() {}
+    NvmlLib(const NvmlLib&)            = delete;
+    NvmlLib& operator=(const NvmlLib&) = delete;
+
+    void unload() {
+        if (ok && Shutdown) Shutdown();
+        ok = false;
+#if IS_WINDOWS
+        if (h) FreeLibrary(h);
+#else
+        if (h) dlclose(h);
+#endif
+        h = nullptr;
+    }
+    ~NvmlLib() { unload(); }
+};
+
+// One NVML GPU.  On an SOC part (GB10 / Thor) the memory query answers
+// NOT_SUPPORTED by design, because there is no framebuffer to report.
+struct NvGpu {
+    NvmlDevice   dev = nullptr;
+    string       name, bus_id;
+    unsigned int pci_dev_id = 0;    // (device << 16) | vendor, as NVML packs it
+    bool         claimed    = false; // already matched to a DXGI adapter
+};
+
+struct NvmlState {
+    NvmlLib        lib;
+    vector<NvGpu>  gpus;
+    string         driver_ver, nvml_ver, cuda_ver;
+};
+
+static void nvml_init(NvmlState& st) {
+    if (!st.lib.load()) return;
+    NvmlLib& L = st.lib;
+
+    char buf[NVML_VER_BUF];
+    if (L.SystemGetDriverVersion && L.SystemGetDriverVersion(buf, sizeof(buf)) == NVML_OK)
+        st.driver_ver = buf;
+    if (L.SystemGetNVMLVersion && L.SystemGetNVMLVersion(buf, sizeof(buf)) == NVML_OK)
+        st.nvml_ver = buf;
+    if (L.SystemGetCudaDriverVersion) {
+        int cv = 0;
+        if (L.SystemGetCudaDriverVersion(&cv) == NVML_OK && cv > 0)
+            st.cuda_ver = sfmt("%d.%d", cv / 1000, (cv % 1000) / 10);
+    }
+
+    unsigned int count = 0;
+    if (L.DeviceGetCount(&count) != NVML_OK) return;
+    for (unsigned int i = 0; i < count; i++) {
+        NvmlDevice d = nullptr;
+        // The count includes devices this user may not open; skip, never abort.
+        if (L.DeviceGetHandleByIndex(i, &d) != NVML_OK || !d) continue;
+        NvGpu g;
+        g.dev = d;
+        char nm[NVML_NAME_BUF] = {0};
+        if (L.DeviceGetName && L.DeviceGetName(d, nm, sizeof(nm)) == NVML_OK) g.name = tidy_name(nm);
+        if (g.name.empty()) g.name = "NVIDIA GPU";
+        NvmlPciInfo pci;
+        memset(&pci, 0, sizeof(pci));
+        if (L.DeviceGetPciInfo && L.DeviceGetPciInfo(d, &pci) == NVML_OK) {
+            pci.busId[sizeof(pci.busId) - 1]             = 0;
+            pci.busIdLegacy[sizeof(pci.busIdLegacy) - 1] = 0;
+            // The _v3 entry point fills busId; the _v2 fallback fills only the
+            // 4-digit-domain busIdLegacy and can leave busId empty.
+            g.bus_id     = pci.busId[0] ? pci.busId : pci.busIdLegacy;
+            g.pci_dev_id = pci.pciDeviceId;
+            // NVML prints an 8-hex-digit domain; sysfs and lspci use 4.
+            if (g.bus_id.size() > 4 && g.bus_id.compare(0, 4, "0000") == 0)
+                g.bus_id = g.bus_id.substr(4);
+        }
+        st.gpus.push_back(g);
+    }
+}
+
+// Fills one Device from an NVML handle.  Anything NVML declines to answer stays
+// N/A: NOT_SUPPORTED and NO_PERMISSION are both normal outcomes here, not errors.
+// In `overlay` mode the caller has already established the device's identity
+// (on Windows that comes from DXGI, which is authoritative for adapter naming
+// and LUID), so only the sensor fields are written.
+static void nvml_fill_device(NvmlState& st, const NvGpu& g, Device& out, int idx,
+                             bool overlay = false) {
+    NvmlLib& L = st.lib;
+    if (!overlay) {
+        out.index      = idx;
+        out.type       = "GPU";
+        out.name       = g.name;
+        out.driver     = "nvidia";
+        out.driver_ver = st.driver_ver.empty() ? string() : ("nvidia " + st.driver_ver);
+        out.bus_id     = g.bus_id.empty() ? string(NA) : g.bus_id;
+
+        if (!g.bus_id.empty()) {
+            SubUnit su;
+            su.owner = "GPU" + to_string(idx);
+            su.name  = "pci " + g.bus_id;
+            out.subs.push_back(su);
+        }
+    }
+
+    if (L.DeviceGetUtilizationRates) {
+        NvmlUtilization u;
+        if (L.DeviceGetUtilizationRates(g.dev, &u) == NVML_OK) {
+            out.util_pct.set((double)u.gpu);
+            SubUnit su;
+            su.owner = "GPU" + to_string(idx);
+            su.name  = "memory bus duty cycle";     // NOT memory occupancy
+            su.util_pct.set((double)u.memory);
+            out.subs.push_back(su);
+        }
+    }
+
+    // ---- memory ----
+    // The return code, not the mere fact of failure, is what distinguishes the
+    // two cases: NOT_SUPPORTED means "this GPU has no framebuffer", while
+    // NO_PERMISSION or a lost GPU means "the answer is unknown".  Substituting
+    // system RAM for the second case would hand a discrete card the host's RAM
+    // as its VRAM.
+    bool haveMem = false;
+    int  memRc   = NVML_NOT_SUPPORTED;
+    if (L.DeviceGetMemoryInfoV2) {
+        NvmlMemoryV2 m;
+        memset(&m, 0, sizeof(m));
+        m.version = NVML_MEMORY_V2;
+        memRc = L.DeviceGetMemoryInfoV2(g.dev, &m);
+        if (memRc == NVML_OK && m.total > 0) {
+            out.mem_total_mib.set((double)m.total / (1024.0 * 1024.0));
+            // total - free is the figure comparable with the v1 struct and with
+            // nvidia-smi; v2's `used` excludes the driver reservation.
+            out.mem_used_mib.set((double)(m.total - m.free) / (1024.0 * 1024.0));
+            haveMem = true;
+            if (m.reserved > 0) {
+                SubUnit su;
+                su.owner = "GPU" + to_string(idx);
+                su.name  = sfmt("reserved by driver/firmware: %.0f MiB",
+                                (double)m.reserved / (1024.0 * 1024.0));
+                out.subs.push_back(su);
+            }
+        }
+    }
+    if (!haveMem && L.DeviceGetMemoryInfo) {
+        NvmlMemoryV1 m;
+        memset(&m, 0, sizeof(m));
+        memRc = L.DeviceGetMemoryInfo(g.dev, &m);
+        if (memRc == NVML_OK && m.total > 0) {
+            out.mem_total_mib.set((double)m.total / (1024.0 * 1024.0));
+            out.mem_used_mib.set((double)m.used / (1024.0 * 1024.0));
+            haveMem = true;
+        }
+    }
+    SubUnit msu;
+    msu.owner = "GPU" + to_string(idx);
+    if (haveMem) {
+        out.mem_kind = "Dedicated";
+    } else if (memRc == NVML_NOT_SUPPORTED) {
+        // GB10 (DGX Spark), Jetson Thor: the GPU is integrated, has no
+        // framebuffer, and shares one pool with the CPU, so NVML declines the
+        // query by design.  That pool IS the GPU's memory, so the row shows
+        // exactly what the CPU row shows, from the same read.
+        out.mem_kind = "Shared";
+        Opt total, used;
+        system_mem_mib(total, used);
+        if (total.has) out.mem_total_mib = total;
+        if (used.has)  out.mem_used_mib  = used;
+        msu.name = "unified memory: shared with the CPU";
+        out.subs.push_back(msu);
+    } else {
+        // The query was refused, not declined.  Leave whatever the caller
+        // already had (DXGI and PDH on Windows) rather than substituting the
+        // host's RAM for a discrete card's VRAM.
+        msu.name = memRc == NVML_NO_PERMISSION ? "memory: NVML query needs permission"
+                                               : "memory: NVML query failed";
+        out.subs.push_back(msu);
+    }
+
+    // ---- temperature ----
+    if (L.DeviceGetTemperatureV) {          // nvmlDeviceGetTemperature is deprecated in NVML 13
+        NvmlTemperatureV1 t;
+        memset(&t, 0, sizeof(t));
+        t.version    = NVML_TEMPERATURE_V1;
+        t.sensorType = 0;                   // NVML_TEMPERATURE_GPU
+        if (L.DeviceGetTemperatureV(g.dev, &t) == NVML_OK) out.temp_c.set((double)t.temperature);
+    }
+    if (!out.temp_c.has && L.DeviceGetTemperature) {
+        unsigned int c = 0;
+        if (L.DeviceGetTemperature(g.dev, 0, &c) == NVML_OK) out.temp_c.set((double)c);
+    }
+
+    // ---- power (milliwatts throughout) ----
+    if (L.DeviceGetPowerUsage) {
+        unsigned int mw = 0;
+        if (L.DeviceGetPowerUsage(g.dev, &mw) == NVML_OK) out.power_w.set(mw / 1000.0);
+    }
+    // The enforced limit is what nvidia-smi shows after the cap in Pwr:Usage/Cap:
+    // it folds in every limiter, including out-of-band ones.
+    if (L.DeviceGetEnforcedPowerLimit) {
+        unsigned int mw = 0;
+        if (L.DeviceGetEnforcedPowerLimit(g.dev, &mw) == NVML_OK && mw > 0)
+            out.power_limit_w.set(mw / 1000.0);
+    }
+    if (!out.power_limit_w.has && L.DeviceGetPowerManagementLimit) {
+        unsigned int mw = 0;
+        if (L.DeviceGetPowerManagementLimit(g.dev, &mw) == NVML_OK && mw > 0)
+            out.power_limit_w.set(mw / 1000.0);
+    }
+
+    // ---- clocks ----
+    if (L.DeviceGetClockInfo) {
+        unsigned int mhz = 0;
+        if (L.DeviceGetClockInfo(g.dev, NVML_CLOCK_SM, &mhz) == NVML_OK) out.clock_cur_mhz.set(mhz);
+        else if (L.DeviceGetClockInfo(g.dev, NVML_CLOCK_GRAPHICS, &mhz) == NVML_OK)
+            out.clock_cur_mhz.set(mhz);
+    }
+    if (L.DeviceGetMaxClockInfo) {
+        unsigned int mhz = 0;
+        if (L.DeviceGetMaxClockInfo(g.dev, NVML_CLOCK_SM, &mhz) == NVML_OK) out.clock_max_mhz.set(mhz);
+        else if (L.DeviceGetMaxClockInfo(g.dev, NVML_CLOCK_GRAPHICS, &mhz) == NVML_OK)
+            out.clock_max_mhz.set(mhz);
+    }
+    if (L.DeviceGetClockInfo) {             // memory clock as a sub-unit
+        unsigned int cur = 0, mx = 0;
+        bool haveCur = L.DeviceGetClockInfo(g.dev, NVML_CLOCK_MEM, &cur) == NVML_OK;
+        bool haveMax = L.DeviceGetMaxClockInfo &&
+                       L.DeviceGetMaxClockInfo(g.dev, NVML_CLOCK_MEM, &mx) == NVML_OK;
+        if (haveCur || haveMax) {
+            SubUnit su;
+            su.owner = "GPU" + to_string(idx);
+            su.name  = "memory clock (nvml)";
+            if (haveCur) su.clock_mhz.set(cur);
+            if (haveMax) su.clock_max_mhz.set(mx);
+            out.subs.push_back(su);
+        }
+    }
+
+    // ---- fan ----
+    if (L.DeviceGetFanSpeed) {
+        unsigned int pct = 0;
+        if (L.DeviceGetFanSpeed(g.dev, &pct) == NVML_OK) {
+            SubUnit su;
+            su.owner = "GPU" + to_string(idx);
+            // A percentage of maximum noise tolerance; it can legitimately exceed 100.
+            su.name  = sfmt("fan: %u%% of max", pct);
+            out.subs.push_back(su);
+        }
+    }
+}
 
 // ============================================================================
 // ============================================================================
@@ -752,47 +1348,2307 @@ static VramInfo query_vram(const string& devnode, const string& driver) {
     return vi;
 }
 
-// ------------------------------------------------- Intel GPU name table -----
-// /usr/share/hwdata/pci.ids lags months behind for new silicon (Battlemage in
-// particular), which is why two Arc Pro B70 cards both render as the generic
-// "Intel Graphics".  This curated table fills the gap; pci.ids still wins when
-// it has a specific name.
-static string intel_gpu_name(const string& dev4) {
-    static const struct { const char* id; const char* name; } T[] = {
-        // Battlemage - BMG-G21
-        {"e202","Arc Graphics (BMG-G21)"}, {"e209","Arc Graphics (BMG-G21)"},
-        {"e20b","Arc B580"},               {"e20c","Arc B570"},
-        {"e20d","Arc Graphics (BMG-G21)"}, {"e210","Arc Graphics (BMG-G21)"},
-        {"e211","Arc Pro B60"},            {"e212","Arc Pro B50"},
-        {"e215","Arc Graphics (BMG-G21)"}, {"e216","Arc Graphics (BMG-G21)"},
-        // Battlemage - BMG-G31
-        {"e220","Arc Graphics (BMG-G31)"}, {"e221","Arc Graphics (BMG-G31)"},
-        {"e222","Arc Pro B65"},            {"e223","Arc Pro B70"},
-        // Alchemist
-        {"56a0","Arc A770"}, {"56a1","Arc A750"}, {"56a5","Arc A380"}, {"56a6","Arc A310"},
-        {"5690","Arc A770M"},{"5691","Arc A730M"},{"5693","Arc A370M"},
-        // Arrow Lake
-        {"7d67","Arrow Lake-S Graphics"},  {"b640","Arrow Lake-H Graphics"},
-        {"7d41","Arrow Lake-U Graphics"},  {"7d51","Arc Pro 130T/140T"},
-        {"7dd1","Arrow Lake-P Graphics"},
-        // Lunar Lake
-        {"6420","Arc Graphics 130V/140V"}, {"64a0","Arc Graphics 130V/140V"},
-        {"64b0","Arc Graphics 130V/140V"},
-        // Meteor Lake
-        {"7d55","Arc Graphics (Meteor Lake-P)"}, {"7dd5","Graphics (Meteor Lake-P)"},
-        {"7d45","Graphics (Meteor Lake-U)"},     {"7d40","Graphics (Meteor Lake)"},
-        {"7d60","Graphics (Meteor Lake)"},
-    };
-    for (auto& e : T) if (dev4 == e.id) return e.name;
-    return "";
+// ------------------------------------------------- GPU name resolution -----
+// Three sources, consulted until one returns an actual model name:
+//   1. The vendor runtime, where there is one - NVML on NVIDIA, DXGI on Windows.
+//      Always authoritative; the tables below never override it.
+//   2. GENERATED - the graphics rows of upstream pci.ids, compiled in, so that
+//      a machine whose installed /usr/share/hwdata/pci.ids is a year out of
+//      date still names an Arc Pro B70, a Radeon AI PRO R9700 or an RTX 5090.
+//   3. CURATED - hand-checked entries for the rows upstream still records as a
+//      bare "Intel Graphics", plus friendlier names for GB10 and Jetson Thor.
+// The installed pci.ids is consulted separately, before these tables, and is
+// discarded when it answers with something generic.
+struct PciName { uint16_t id; const char* name; };
+
+static const char* pci_table_lookup(const PciName* t, size_t n, uint16_t id) {
+    for (size_t i = 0; i < n; i++) if (t[i].id == id) return t[i].name;
+    return nullptr;
 }
+
+// ---- curated: for rows upstream pci.ids still leaves generic ---------------
+static const PciName INTEL_GPU_NEW[] = {
+    // Battlemage - BMG-G21
+    {0xe202,"Arc Graphics (BMG-G21)"}, {0xe209,"Arc Graphics (BMG-G21)"},
+    {0xe20b,"Arc B580"},               {0xe20c,"Arc B570"},
+    {0xe20d,"Arc Graphics (BMG-G21)"}, {0xe210,"Arc Graphics (BMG-G21)"},
+    {0xe211,"Arc Pro B60"},            {0xe212,"Arc Pro B50"},
+    {0xe215,"Arc Graphics (BMG-G21)"}, {0xe216,"Arc Graphics (BMG-G21)"},
+    // Battlemage - BMG-G31
+    {0xe220,"Arc Graphics (BMG-G31)"}, {0xe221,"Arc Graphics (BMG-G31)"},
+    {0xe222,"Arc Pro B65"},            {0xe223,"Arc Pro B70"},
+    // Panther Lake (Core Ultra series 3)
+    {0xb080,"Arc Graphics (Panther Lake)"}, {0xb081,"Arc Graphics (Panther Lake)"},
+    {0xb082,"Arc Graphics (Panther Lake)"}, {0xb083,"Arc Graphics (Panther Lake)"},
+    {0xb084,"Arc Graphics (Panther Lake)"}, {0xb085,"Arc Graphics (Panther Lake)"},
+    {0xb086,"Arc Graphics (Panther Lake)"}, {0xb087,"Arc Graphics (Panther Lake)"},
+    {0xb08f,"Arc Graphics (Panther Lake)"}, {0xb090,"Arc Graphics (Panther Lake)"},
+    {0xb0a0,"Arc Graphics (Panther Lake)"}, {0xb0b0,"Arc Graphics (Panther Lake)"},
+    {0xfd80,"Arc Graphics (Panther Lake)"}, {0xfd81,"Arc Graphics (Panther Lake)"},
+    // Lunar Lake / Arrow Lake
+    {0x6420,"Arc Graphics 130V/140V"},  {0x64a0,"Arc Graphics 130V/140V"},
+    {0x64b0,"Arc Graphics 130V/140V"},  {0x7d67,"Arrow Lake-S Graphics"},
+    {0xb640,"Arrow Lake-H Graphics"},   {0x7d41,"Arrow Lake-U Graphics"},
+    {0x7d51,"Arc Pro 130T/140T"},       {0x7dd1,"Arrow Lake-P Graphics"},
+};
+
+static const PciName AMD_GPU_NEW[] = {
+    // RDNA 4
+    {0x7550,"Radeon RX 9070 series"},   {0x7551,"Radeon AI PRO R9700"},
+    {0x7590,"Radeon RX 9060 XT / 9050"},
+    // Zen 5 integrated
+    {0x150e,"Radeon 880M / 890M"},      {0x1114,"Radeon 840M / 860M"},
+    {0x1586,"Radeon 8050S / 8060S"},    {0x13c0,"Radeon Graphics (Granite Ridge)"},
+    {0x1902,"Radeon Graphics (Krackan)"},
+};
+
+// AMD XDNA NPU, from drivers/accel/amdxdna/amdxdna_pci_drv.c
+static const PciName AMD_NPU_IDS[] = {
+    {0x1502,"Ryzen AI NPU"}, {0x17f0,"Ryzen AI NPU (XDNA2)"},
+    {0x17f2,"Ryzen AI NPU (XDNA2)"}, {0x17f3,"Ryzen AI NPU (XDNA2)"},
+    {0x1b0b,"Ryzen AI NPU"}, {0x1b0c,"Ryzen AI NPU"},
+};
+
+// Generated from upstream pci.ids 2026.08.22: the graphics rows for this vendor.
+// Consulted when the vendor runtime is absent; a name here beats a stale
+// installed /usr/share/hwdata/pci.ids, which can lag new silicon by a year.
+static const PciName INTEL_GPU_IDS[] = {
+    {0x0042,"Core Processor Integrated Graphics Controller"},
+    {0x0046,"Core Processor Integrated Graphics Controller"},
+    {0x004a,"Core Processor Integrated Graphics Controller"},
+    {0x0102,"2nd Generation Core Processor Family Integrated Graphics Controller"},
+    {0x0106,"2nd Generation Core Processor Family Integrated Graphics Controller"},
+    {0x010a,"Xeon E3-1200 Processor Family Integrated Graphics Controller"},
+    {0x010b,"Xeon E3-1200/2nd Generation Core Processor Family Integrated Graphics"},
+    {0x010e,"Xeon E3-1200/2nd Generation Core Processor Family Integrated Graphics"},
+    {0x0112,"2nd Generation Core Processor Family Integrated Graphics Controller"},
+    {0x0116,"2nd Generation Core Processor Family Integrated Graphics Controller"},
+    {0x0122,"2nd Generation Core Processor Family Integrated Graphics Controller"},
+    {0x0126,"2nd Generation Core Processor Family Integrated Graphics Controller"},
+    {0x0152,"Xeon E3-1200 v2/3rd Gen Core processor Graphics Controller"},
+    {0x015e,"Xeon E3-1200 v2/3rd Gen Core processor Graphics Controller"},
+    {0x016a,"Xeon E3-1200 v2/3rd Gen Core processor Graphics Controller"},
+    {0x0172,"Xeon E3-1200 v2/3rd Gen Core processor Graphics Controller"},
+    {0x0176,"3rd Gen Core processor Graphics Controller"},
+    {0x0402,"Xeon E3-1200 v3/4th Gen Core Processor Integrated Graphics Controller"},
+    {0x0406,"Haswell Integrated Graphics Controller"},
+    {0x040a,"Xeon E3-1200 v3 Processor Integrated Graphics Controller"},
+    {0x0412,"Xeon E3-1200 v3/4th Gen Core Processor Integrated Graphics Controller"},
+    {0x0416,"4th Gen Core Processor Integrated Graphics Controller"},
+    {0x041a,"Xeon E3-1200 v3 Processor Integrated Graphics Controller"},
+    {0x041e,"4th Generation Core Processor Family Integrated Graphics Controller"},
+    {0x080d,"Moorestown External Displays"},
+    {0x08cf,"Atom Processor Z2760 Integrated Graphics Controller"},
+    {0x0a06,"Haswell-ULT Integrated Graphics Controller"},
+    {0x0a16,"Haswell-ULT Integrated Graphics Controller"},
+    {0x0a22,"Haswell-ULT Integrated Graphics Controller"},
+    {0x0a26,"Haswell-ULT Integrated Graphics Controller"},
+    {0x0a2a,"Haswell-ULT Integrated Graphics Controller"},
+    {0x0a2e,"Haswell-ULT Integrated Graphics Controller"},
+    {0x0b25,"Data Streaming Accelerator (DSA)"},
+    {0x0b69,"Data Center GPU Max 1450"},
+    {0x0b6e,"Data Center GPU Max 1100C"},
+    {0x0bd4,"Data Center GPU Max 1550VG"},
+    {0x0bd5,"Data Center GPU Max 1550"},
+    {0x0bd6,"Data Center GPU Max 1550"},
+    {0x0bd7,"Data Center GPU Max 1350"},
+    {0x0bd8,"Data Center GPU Max 1350"},
+    {0x0bd9,"Data Center GPU Max 1100"},
+    {0x0bda,"Data Center GPU Max 1100"},
+    {0x0bdb,"Data Center GPU Max 1100"},
+    {0x0be0,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
+    {0x0be1,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
+    {0x0be2,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
+    {0x0be3,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
+    {0x0be4,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
+    {0x0be5,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
+    {0x0be6,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
+    {0x0be7,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
+    {0x0be8,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
+    {0x0be9,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
+    {0x0bea,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
+    {0x0beb,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
+    {0x0bec,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
+    {0x0bed,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
+    {0x0bee,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
+    {0x0bef,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
+    {0x0cfe,"In-Memory Analytics Accelerator (IAA)"},
+    {0x0d12,"Crystal Well Integrated Graphics Controller"},
+    {0x0d16,"Crystal Well Integrated Graphics Controller"},
+    {0x0d22,"Crystal Well Integrated Iris Pro Graphics 5200"},
+    {0x0d26,"Crystal Well Integrated Graphics Controller"},
+    {0x0d36,"Crystal Well Integrated Graphics Controller"},
+    {0x0f31,"Atom Processor Z36xxx/Z37xxx Series Graphics & Display"},
+    {0x1240,"82752 (752) AGP Graphics Accelerator"},
+    {0x1602,"Broadwell-U Integrated Graphics"},
+    {0x1606,"HD Graphics"},
+    {0x160a,"Broadwell-U Integrated Graphics"},
+    {0x160b,"Broadwell-U Integrated Graphics"},
+    {0x160d,"Broadwell-U Integrated Graphics"},
+    {0x160e,"Broadwell-U Integrated Graphics"},
+    {0x1612,"HD Graphics 5600"},
+    {0x1616,"HD Graphics 5500"},
+    {0x161a,"Broadwell-U Integrated Graphics"},
+    {0x161b,"Broadwell-U Integrated Graphics"},
+    {0x161d,"Broadwell-U Integrated Graphics"},
+    {0x161e,"HD Graphics 5300"},
+    {0x1622,"Iris Pro Graphics 6200"},
+    {0x1626,"HD Graphics 6000"},
+    {0x162a,"Iris Pro Graphics P6300"},
+    {0x162b,"Iris Graphics 6100"},
+    {0x162d,"Broadwell-U Integrated Graphics"},
+    {0x162e,"Broadwell-U Integrated Graphics"},
+    {0x1632,"Broadwell-U Integrated Graphics"},
+    {0x1636,"Broadwell-U Integrated Graphics"},
+    {0x163a,"Broadwell-U Integrated Graphics"},
+    {0x163b,"Broadwell-U Integrated Graphics"},
+    {0x163d,"Broadwell-U Integrated Graphics"},
+    {0x163e,"Broadwell-U Integrated Graphics"},
+    {0x1902,"HD Graphics 510"},
+    {0x1906,"HD Graphics 510"},
+    {0x190b,"HD Graphics 510"},
+    {0x1912,"HD Graphics 530"},
+    {0x1916,"HD Graphics 520"},
+    {0x191b,"HD Graphics 530"},
+    {0x191d,"HD Graphics P530"},
+    {0x191e,"HD Graphics 515"},
+    {0x1921,"HD Graphics 520"},
+    {0x1923,"HD Graphics 535"},
+    {0x1926,"Iris Graphics 540"},
+    {0x1927,"Iris Graphics 550"},
+    {0x192b,"Iris Graphics 555"},
+    {0x192d,"Iris Graphics P555"},
+    {0x1932,"Iris Pro Graphics 580"},
+    {0x193a,"Iris Pro Graphics P580"},
+    {0x193b,"Iris Pro Graphics 580"},
+    {0x193d,"Iris Pro Graphics P580"},
+    {0x1a12,"Timna CPU Graphics"},
+    {0x22b0,"Atom/Celeron/Pentium Processor x5-E8000/J3xxx/N3xxx Integrated Graphics"},
+    {0x22b1,"Atom/Celeron/Pentium Processor x5-E8000/J3xxx/N3xxx Integrated Graphics"},
+    {0x2572,"82865G Integrated Graphics Controller"},
+    {0x2582,"82915G/GV/910GL Integrated Graphics Controller"},
+    {0x258a,"E7221 Integrated Graphics Controller"},
+    {0x2592,"Mobile 915GM/GMS/910GML Express Graphics Controller"},
+    {0x2772,"82945G/GZ Integrated Graphics Controller"},
+    {0x2776,"82945G/GZ Integrated Graphics Controller"},
+    {0x2780,"82915G/GV/GL/910GL [Grantsdale] Graphics Device"},
+    {0x2782,"82915G Integrated Graphics Controller"},
+    {0x2792,"Mobile 915GM/GMS/910GML Express Graphics Controller"},
+    {0x27a2,"Mobile 945GM/GMS, 943/940GML Express Integrated Graphics Controller"},
+    {0x27a6,"Mobile 945GM/GMS/GME, 943/940GML Express Integrated Graphics Controller"},
+    {0x27ae,"Mobile 945GSE Express Integrated Graphics Controller"},
+    {0x2972,"82946GZ/GL Integrated Graphics Controller"},
+    {0x2973,"82946GZ/GL Integrated Graphics Controller"},
+    {0x2982,"82G35 Express Integrated Graphics Controller"},
+    {0x2983,"82G35 Express Integrated Graphics Controller"},
+    {0x2992,"82Q963/Q965 Integrated Graphics Controller"},
+    {0x2993,"82Q963/Q965 Integrated Graphics Controller"},
+    {0x29a2,"82G965 Integrated Graphics Controller"},
+    {0x29a3,"82G965 Integrated Graphics Controller"},
+    {0x29b2,"82Q35 Express Integrated Graphics Controller"},
+    {0x29b3,"82Q35 Express Integrated Graphics Controller"},
+    {0x29c2,"82G33/G31 Express Integrated Graphics Controller"},
+    {0x29c3,"82G33/G31 Express Integrated Graphics Controller"},
+    {0x29d2,"82Q33 Express Integrated Graphics Controller"},
+    {0x29d3,"82Q33 Express Integrated Graphics Controller"},
+    {0x2a02,"Mobile GM965/GL960 Integrated Graphics Controller (primary)"},
+    {0x2a03,"Mobile GM965/GL960 Integrated Graphics Controller (secondary)"},
+    {0x2a12,"Mobile GME965/GLE960 Integrated Graphics Controller"},
+    {0x2a13,"Mobile GME965/GLE960 Integrated Graphics Controller"},
+    {0x2e5b,"Graphics Media Accelerator 500 Graphics"},
+    {0x2e61,"CE Media Processor Video Display Controller"},
+    {0x3184,"UHD Graphics 605"},
+    {0x3185,"UHD Graphics 600"},
+    {0x3577,"82830M/MG Integrated Graphics Controller"},
+    {0x3582,"82852/855GM Integrated Graphics Device"},
+    {0x358e,"82854 GMCH Integrated Graphics Device"},
+    {0x3e90,"UHD Graphics 610"},
+    {0x3e91,"UHD Graphics 630"},
+    {0x3e92,"UHD Graphics 630"},
+    {0x3e93,"UHD Graphics 610"},
+    {0x3e94,"UHD Graphics P630"},
+    {0x3e96,"UHD Graphics P630"},
+    {0x3e98,"UHD Graphics 630"},
+    {0x3e9a,"UHD Graphics P630"},
+    {0x3e9b,"UHD Graphics 630"},
+    {0x3e9c,"UHD Graphics 610"},
+    {0x3ea0,"UHD Graphics 620"},
+    {0x3ea1,"UHD Graphics 610"},
+    {0x3ea5,"Iris Plus Graphics 655"},
+    {0x3ea6,"Iris Plus Graphics 645"},
+    {0x3ea8,"Iris Plus Graphics 655"},
+    {0x3ea9,"UHD Graphics 620"},
+    {0x4100,"Moorestown Graphics and Video"},
+    {0x4108,"Atom Processor E6xx Integrated Graphics Controller"},
+    {0x4109,"Atom Processor E6xx Integrated Graphics Controller"},
+    {0x410a,"Atom Processor E6xx Integrated Graphics Controller"},
+    {0x410b,"Atom Processor E6xx Integrated Graphics Controller"},
+    {0x410c,"Atom Processor E6xx Integrated Graphics Controller"},
+    {0x410d,"Atom Processor E6xx Integrated Graphics Controller"},
+    {0x410e,"Atom Processor E6xx Integrated Graphics Controller"},
+    {0x410f,"Atom Processor E6xx Integrated Graphics Controller"},
+    {0x4511,"Elkhart Lake Gaussian and Neural Accelerator"},
+    {0x4555,"UHD Graphics Gen11 16EU"},
+    {0x4571,"UHD Graphics Gen11 32EU"},
+    {0x4626,"Alder Lake-P Integrated Graphics Controller"},
+    {0x4628,"UHD Graphics"},
+    {0x462a,"UHD Graphics"},
+    {0x4636,"UHD Graphics"},
+    {0x4638,"UHD Graphics"},
+    {0x463a,"UHD Graphics"},
+    {0x464f,"12th Gen Core Processor Gaussian & Neural Accelerator"},
+    {0x467e,"GNA Scoring Accelerator"},
+    {0x4680,"UHD Graphics 770"},
+    {0x4682,"UHD Graphics 730"},
+    {0x4688,"UHD Graphics 770"},
+    {0x468a,"UHD Graphics"},
+    {0x468b,"UHD Graphics"},
+    {0x4690,"UHD Graphics 770"},
+    {0x4692,"UHD Graphics 730"},
+    {0x4693,"UHD Graphics 710"},
+    {0x46a1,"UHD Graphics"},
+    {0x46a3,"UHD Graphics"},
+    {0x46a6,"Iris Xe Graphics"},
+    {0x46a8,"Iris Xe Graphics"},
+    {0x46aa,"Iris Xe Graphics"},
+    {0x46b0,"Iris Xe Graphics"},
+    {0x46b1,"Iris Xe Graphics"},
+    {0x46b3,"UHD Graphics"},
+    {0x46b6,"Iris Xe Graphics"},
+    {0x46b8,"Iris Xe Graphics"},
+    {0x46ba,"Iris Xe Graphics"},
+    {0x46c1,"Iris Xe Graphics"},
+    {0x46c3,"UHD Graphics"},
+    {0x46d0,"UHD Graphics"},
+    {0x46d1,"UHD Graphics"},
+    {0x46d2,"UHD Graphics"},
+    {0x46d3,"Intel Graphics"},
+    {0x46d4,"Intel Graphics"},
+    {0x4905,"Iris Xe MAX Graphics"},
+    {0x4906,"Iris Xe Pod"},
+    {0x4907,"Server GPU SG-18M"},
+    {0x4908,"Iris Xe Graphics"},
+    {0x4909,"Iris Xe MAX 100"},
+    {0x4c8a,"UHD Graphics 750"},
+    {0x4c8b,"UHD Graphics 730"},
+    {0x4c90,"UHD Graphics P750"},
+    {0x4c9a,"UHD Graphics"},
+    {0x4e55,"UHD Graphics"},
+    {0x4e61,"UHD Graphics"},
+    {0x4e71,"UHD Graphics"},
+    {0x4f80,"Intel Xe Graphics"},
+    {0x4f81,"Intel Xe Graphics"},
+    {0x4f82,"Intel Xe Graphics"},
+    {0x4f83,"Intel Xe Graphics"},
+    {0x4f84,"Intel Xe Graphics"},
+    {0x4f85,"Intel Xe Graphics"},
+    {0x4f86,"Intel Xe Graphics"},
+    {0x4f87,"Intel Xe Graphics"},
+    {0x4f88,"Intel Xe Graphics"},
+    {0x4f89,"Xe Graphics"},
+    {0x4f8c,"Xe Graphics"},
+    {0x5002,"LE80578 Graphics Processor Unit"},
+    {0x5009,"LE80578 Video Display Controller"},
+    {0x5690,"Arc A770M"},
+    {0x5691,"Arc A730M"},
+    {0x5692,"Arc A550M"},
+    {0x5693,"Arc A370M"},
+    {0x5694,"Arc A350M"},
+    {0x5695,"Iris Xe MAX A200M"},
+    {0x5696,"Arc A570M"},
+    {0x5697,"Arc A530M"},
+    {0x5698,"Arc Xe Graphics"},
+    {0x56a0,"Arc A770"},
+    {0x56a1,"Arc A750"},
+    {0x56a2,"Arc A580"},
+    {0x56a3,"Arc Xe Graphics"},
+    {0x56a4,"Arc Xe Graphics"},
+    {0x56a5,"Arc A380"},
+    {0x56a6,"Arc A310"},
+    {0x56a7,"Arc Xe Graphics"},
+    {0x56a8,"Arc Xe Graphics"},
+    {0x56a9,"Arc Xe Graphics"},
+    {0x56b0,"Arc Pro A30M"},
+    {0x56b1,"Arc Pro A40/A50"},
+    {0x56b2,"Arc Pro A60M"},
+    {0x56b3,"Arc Pro A60"},
+    {0x56ba,"Arc A380E"},
+    {0x56bb,"Arc A310E"},
+    {0x56bc,"Arc A370E"},
+    {0x56bd,"Arc A350E"},
+    {0x56be,"Arc A750E"},
+    {0x56bf,"Arc A580E"},
+    {0x56c0,"Data Center GPU Flex 170"},
+    {0x56c1,"Data Center GPU Flex 140"},
+    {0x56c2,"Data Center GPU Flex 170V"},
+    {0x5902,"HD Graphics 610"},
+    {0x5906,"HD Graphics 610"},
+    {0x590b,"HD Graphics 610"},
+    {0x5912,"HD Graphics 630"},
+    {0x5916,"HD Graphics 620"},
+    {0x5917,"UHD Graphics 620"},
+    {0x591b,"HD Graphics 630"},
+    {0x591c,"UHD Graphics 615"},
+    {0x591d,"HD Graphics P630"},
+    {0x591e,"HD Graphics 615"},
+    {0x5921,"HD Graphics 620"},
+    {0x5923,"HD Graphics 635"},
+    {0x5926,"Iris Plus Graphics 640"},
+    {0x5927,"Iris Plus Graphics 650"},
+    {0x5a84,"HD Graphics 505"},
+    {0x5a85,"HD Graphics 500"},
+    {0x6420,"Intel Graphics"},
+    {0x643e,"Core Ultra 200V Series Processors NPU"},
+    {0x64a0,"Core Ultra 200V Series Processors Arc Graphics 130V/140V GPU"},
+    {0x64b0,"Intel Graphics"},
+    {0x7126,"82810 DC-133 System and Graphics Controller"},
+    {0x7128,"82810-M DC-100 System and Graphics Controller"},
+    {0x712a,"82810-M DC-133 System and Graphics Controller"},
+    {0x7800,"82740 (i740) AGP Graphics Accelerator"},
+    {0x7d1d,"Core Ultra 200H/200V Series Processors NPU"},
+    {0x7d40,"Intel Graphics"},
+    {0x7d41,"Intel Graphics"},
+    {0x7d45,"Intel Graphics"},
+    {0x7d51,"Arc Pro 130T/140T"},
+    {0x7d55,"Intel Arc Graphics"},
+    {0x7d60,"Intel Graphics"},
+    {0x7d67,"Intel Graphics"},
+    {0x7dd1,"Intel Graphics"},
+    {0x7dd5,"Intel Graphics"},
+    {0x8108,"US15W/US15X SCH [Poulsbo] Graphics Controller"},
+    {0x8109,"US15L/UL11L SCH [Poulsbo] Graphics Controller"},
+    {0x8182,"Atom Processor E6xx Integrated Graphics Controller"},
+    {0x87c0,"UHD Graphics 617"},
+    {0x87ca,"UHD Graphics 617"},
+    {0x8a11,"GNA Scoring Accelerator Module"},
+    {0x8a51,"Iris Plus Graphics G7 (Ice Lake)"},
+    {0x8a52,"Iris Plus Graphics G7"},
+    {0x8a53,"Iris Plus Graphics G7"},
+    {0x8a56,"Iris Plus Graphics G1 (Ice Lake)"},
+    {0x8a58,"UHD Graphics G1"},
+    {0x8a5a,"Iris Plus Graphics G4 (Ice Lake)"},
+    {0x8a5c,"Iris Plus Graphics G4 (Ice Lake)"},
+    {0x9840,"UHD Graphics"},
+    {0x9841,"UHD Graphics"},
+    {0x9a11,"GNA Scoring Accelerator module"},
+    {0x9a40,"Iris Xe Graphics"},
+    {0x9a49,"Iris Xe Graphics"},
+    {0x9a60,"UHD Graphics"},
+    {0x9a68,"UHD Graphics"},
+    {0x9a70,"UHD Graphics"},
+    {0x9a78,"UHD Graphics G4"},
+    {0x9b21,"UHD Graphics 620"},
+    {0x9b41,"UHD Graphics"},
+    {0x9ba4,"UHD Graphics 610"},
+    {0x9ba8,"UHD Graphics 610"},
+    {0x9baa,"Comet Lake UHD Graphics"},
+    {0x9bac,"Comet Lake UHD Graphics"},
+    {0x9bc4,"UHD Graphics"},
+    {0x9bc5,"UHD Graphics 630"},
+    {0x9bc6,"UHD Graphics P630"},
+    {0x9bc8,"UHD Graphics 630"},
+    {0x9bca,"Comet Lake UHD Graphics"},
+    {0x9bcc,"Comet Lake UHD Graphics"},
+    {0x9be6,"UHD Graphics P630"},
+    {0x9bf6,"UHD Graphics P630"},
+    {0xa001,"Atom Processor D4xx/D5xx/N4xx/N5xx Integrated Graphics Controller"},
+    {0xa002,"Atom Processor D4xx/D5xx/N4xx/N5xx Integrated Graphics Controller"},
+    {0xa011,"Atom Processor D4xx/D5xx/N4xx/N5xx Integrated Graphics Controller"},
+    {0xa012,"Atom Processor D4xx/D5xx/N4xx/N5xx Integrated Graphics Controller"},
+    {0xa720,"UHD Graphics"},
+    {0xa721,"UHD Graphics"},
+    {0xa74f,"GNA Scoring Accelerator module"},
+    {0xa780,"UHD Graphics 770"},
+    {0xa781,"Raptor Lake-S UHD Graphics"},
+    {0xa782,"Raptor Lake-S UHD Graphics"},
+    {0xa783,"Raptor Lake-S UHD Graphics"},
+    {0xa788,"Raptor Lake-S UHD Graphics"},
+    {0xa789,"Raptor Lake-S UHD Graphics"},
+    {0xa78a,"Raptor Lake-S UHD Graphics"},
+    {0xa78b,"Raptor Lake-S UHD Graphics"},
+    {0xa7a0,"Iris Xe Graphics"},
+    {0xa7a1,"Iris Xe Graphics"},
+    {0xa7a8,"UHD Graphics"},
+    {0xa7a9,"UHD Graphics"},
+    {0xa7aa,"Intel Graphics"},
+    {0xa7ab,"Intel Graphics"},
+    {0xa7ac,"Intel Graphics"},
+    {0xa7ad,"Intel Graphics"},
+    {0xad1d,"Core Ultra 200 Series Processors NPU"},
+    {0xb03e,"Core Ultra Processors (Series 3) NPU"},
+    {0xb080,"Arc B390"},
+    {0xb081,"Arc B370"},
+    {0xb082,"Arc B390"},
+    {0xb083,"Arc B370"},
+    {0xb084,"Arc Pro B390"},
+    {0xb085,"Arc Pro B370"},
+    {0xb086,"Arc Pro B390"},
+    {0xb087,"Arc Pro B370"},
+    {0xb08f,"Intel Graphics"},
+    {0xb090,"Intel Graphics"},
+    {0xb0a0,"Intel Graphics"},
+    {0xb0b0,"Intel Graphics"},
+    {0xb0ff,"Intel Graphics"},
+    {0xb640,"Intel Graphics"},
+    {0xe202,"Intel Graphics"},
+    {0xe20b,"Arc B580"},
+    {0xe20c,"Arc B570"},
+    {0xe20d,"Intel Graphics"},
+    {0xe210,"Intel Graphics"},
+    {0xe211,"Arc Pro B60"},
+    {0xe212,"Arc Pro B50"},
+    {0xe215,"Intel Graphics"},
+    {0xe216,"Intel Graphics"},
+    {0xe220,"Intel Graphics"},
+    {0xe221,"Intel Graphics"},
+    {0xe222,"Arc Pro B65"},
+    {0xe223,"Arc Pro B70"},
+    {0xfd80,"Intel Graphics"},
+    {0xfd81,"Intel Graphics"},
+};
+
+// Generated from upstream pci.ids 2026.08.22: the graphics rows for this vendor.
+// Consulted when the vendor runtime is absent; a name here beats a stale
+// installed /usr/share/hwdata/pci.ids, which can lag new silicon by a year.
+static const PciName AMD_GPU_IDS[] = {
+    {0x1114,"Radeon 840M / 860M Graphics"},
+    {0x1309,"Radeon R6/R7 Graphics"},
+    {0x130a,"Radeon R6 Graphics"},
+    {0x130b,"Radeon R4 Graphics"},
+    {0x130c,"Radeon R7 Graphics"},
+    {0x130d,"Radeon R6 Graphics"},
+    {0x130e,"Radeon R5 Graphics"},
+    {0x130f,"Radeon R7 Graphics"},
+    {0x1313,"Radeon R7 Graphics"},
+    {0x1315,"Radeon R5 Graphics"},
+    {0x1316,"Radeon R5 Graphics"},
+    {0x1318,"Radeon R5 Graphics"},
+    {0x131b,"Radeon R4 Graphics"},
+    {0x131c,"Radeon R7 Graphics"},
+    {0x131d,"Radeon R6 Graphics"},
+    {0x13c0,"Radeon Graphics"},
+    {0x13e9,"Ariel/Navi10Lite"},
+    {0x13f9,"Oberon/Navi12Lite"},
+    {0x1435,"AMD Custom GPU 0405"},
+    {0x145a,"Dummy Function (absent graphics controller)"},
+    {0x1506,"Radeon 610M"},
+    {0x150e,"Radeon 880M / 890M"},
+    {0x154c,"Radeon RX 350"},
+    {0x1586,"Radeon Graphics / Radeon 8050S Graphics / Radeon 8060S Graphics"},
+    {0x15d8,"Radeon Vega Series / Radeon Vega Mobile Series"},
+    {0x15dd,"Radeon Vega Series / Radeon Vega Mobile Series"},
+    {0x1636,"Radeon Vega Series / Radeon Vega Mobile Series"},
+    {0x1638,"Radeon Vega Series / Radeon Vega Mobile Series"},
+    {0x163f,"AMD Custom GPU 0405"},
+    {0x1681,"Radeon 680M"},
+    {0x3150,"Mobility Radeon X600"},
+    {0x3152,"Mobility Radeon X300"},
+    {0x3e50,"Radeon X550/X600"},
+    {0x3e70,"RV380 [Radeon X550/X600] (Secondary)"},
+    {0x4137,"Radeon IGP 340"},
+    {0x4144,"Radeon 9500"},
+    {0x4146,"Radeon 9700 PRO"},
+    {0x4148,"Radeon 9800/9800 SE"},
+    {0x4150,"Radeon 9550/9600/X1050 Series"},
+    {0x4151,"Radeon 9600 Series"},
+    {0x4152,"Radeon 9600/X1050 Series"},
+    {0x4153,"Radeon 9550"},
+    {0x4155,"Radeon 9600"},
+    {0x4158,"Graphics Ultra Pro PCI"},
+    {0x4164,"R300 [Radeon 9500 PRO] (Secondary)"},
+    {0x4165,"R300 [Radeon 9700 PRO] (Secondary)"},
+    {0x4166,"R300 [Radeon 9700 PRO] (Secondary)"},
+    {0x4168,"RV350 [Radeon 9800 SE] (Secondary)"},
+    {0x4170,"RV350 [Radeon 9550/9600/X1050 Series] (Secondary)"},
+    {0x4171,"RV350 [Radeon 9600] (Secondary)"},
+    {0x4172,"RV350 [Radeon 9600/X1050 Series] (Secondary)"},
+    {0x4173,"RV350 [Radeon 9550] (Secondary)"},
+    {0x4242,"All-In-Wonder Radeon 8500 DV"},
+    {0x4336,"Radeon IGP 320M"},
+    {0x4337,"Radeon IGP 330M/340M/345M/350M"},
+    {0x4358,"Graphics Xpression"},
+    {0x4437,"Mobility Radeon 7000 IGP"},
+    {0x4966,"Radeon 9000 Series"},
+    {0x496e,"RV250 [Radeon 9000] (Secondary)"},
+    {0x4a49,"Radeon X800 PRO/GTO AGP"},
+    {0x4a4a,"Radeon X800 GT AGP"},
+    {0x4a4b,"Radeon X800 AGP Series"},
+    {0x4a4e,"Mobility Radeon 9800"},
+    {0x4a4f,"Radeon X850 AGP"},
+    {0x4a50,"Radeon X800 XT Platinum Edition AGP"},
+    {0x4a54,"Radeon X800 VE AGP"},
+    {0x4a69,"R420 [Radeon X800 PRO/GTO] (Secondary)"},
+    {0x4a6a,"R420 [Radeon X800] (Secondary)"},
+    {0x4a6b,"R420 [Radeon X800 XT AGP] (Secondary)"},
+    {0x4a70,"R420 [Radeon X800 XT Platinum Edition AGP] (Secondary)"},
+    {0x4a74,"R420 [Radeon X800 VE] (Secondary)"},
+    {0x4b49,"Radeon X850 XT AGP"},
+    {0x4b4b,"Radeon X850 PRO AGP"},
+    {0x4b4c,"Radeon X850 XT Platinum Edition AGP"},
+    {0x4b69,"R481 [Radeon X850 XT AGP] (Secondary)"},
+    {0x4b6b,"R481 [Radeon X850 PRO AGP] (Secondary)"},
+    {0x4b6c,"R481 [Radeon X850 XT Platinum Edition AGP] (Secondary)"},
+    {0x4c47,"3D Rage IIC PCI / Mobility Radeon 7500/7500C"},
+    {0x4c57,"Mobility Radeon 7500"},
+    {0x4c59,"Rage/Radeon Mobility Series"},
+    {0x4c66,"Mobility FireGL 9000/Radeon 9000"},
+    {0x4c6e,"RV250/M9 [Mobility Radeon 9000] (Secondary)"},
+    {0x4e44,"Radeon 9700/9700 PRO"},
+    {0x4e45,"Radeon 9500 PRO/9700"},
+    {0x4e46,"Radeon 9600 TX"},
+    {0x4e48,"Radeon 9800 Series"},
+    {0x4e49,"Radeon 9800"},
+    {0x4e4a,"Radeon 9800 XXL/XT"},
+    {0x4e50,"Mobility Radeon 9600 (PRO) / 9700"},
+    {0x4e51,"Radeon 9550/9600/X1050 Series"},
+    {0x4e52,"Mobility Radeon 9500/9700 SE"},
+    {0x4e56,"Mobility Radeon 9550"},
+    {0x4e64,"R300 [Radeon 9700 PRO] (Secondary)"},
+    {0x4e65,"R300 [Radeon 9500 PRO] (Secondary)"},
+    {0x4e66,"RV350 [Radeon 9600] (Secondary)"},
+    {0x4e68,"R350 [Radeon 9800 PRO] (Secondary)"},
+    {0x4e69,"R350 [Radeon 9800] (Secondary)"},
+    {0x4e6a,"RV350 [Radeon 9800 XT] (Secondary)"},
+    {0x4e71,"RV350/M10 [Mobility Radeon 9600] (Secondary)"},
+    {0x4f72,"Radeon 9000 Series"},
+    {0x4f73,"RV250 [Radeon 9000 Series] (Secondary)"},
+    {0x5144,"Radeon 7200 / All-In-Wonder Radeon"},
+    {0x514c,"Radeon 8500/8500 LE"},
+    {0x514d,"Radeon 9100"},
+    {0x5157,"Radeon 7500/7500 LE"},
+    {0x5159,"Radeon 7000 / Radeon VE"},
+    {0x5460,"Mobility Radeon X300"},
+    {0x5461,"Mobility Radeon X300"},
+    {0x5462,"Mobility Radeon X600 SE"},
+    {0x5549,"Radeon X800 GTO"},
+    {0x554a,"Radeon X800 XT Platinum Edition"},
+    {0x554b,"Radeon X800 GT/SE"},
+    {0x554d,"Radeon X800 GTO2/XL"},
+    {0x554f,"Radeon X800"},
+    {0x5569,"R423 [Radeon X800 PRO] (Secondary)"},
+    {0x556b,"R423 [Radeon X800 GT] (Secondary)"},
+    {0x556d,"R480 [Radeon X800 GTO2/XL] (Secondary)"},
+    {0x556f,"R430 [Radeon X800] (Secondary)"},
+    {0x564f,"Mobility Radeon X700 XL"},
+    {0x5652,"Mobility Radeon X700"},
+    {0x5653,"Mobility Radeon X700"},
+    {0x5657,"Radeon X550 XTX / X700"},
+    {0x5834,"Radeon 9100 IGP"},
+    {0x5835,"Mobility Radeon 9100 IGP"},
+    {0x5854,"RS480 [Radeon Xpress 200 Series] (Secondary)"},
+    {0x5874,"RS480 [Radeon Xpress 1150] (Secondary)"},
+    {0x5940,"RV280 [Radeon 9200 PRO] (Secondary)"},
+    {0x5941,"RV280 [Radeon 9200] (Secondary)"},
+    {0x5944,"Radeon 9200 SE PCI"},
+    {0x5954,"Radeon Xpress 200 Series"},
+    {0x5955,"Mobility Radeon Xpress 200"},
+    {0x5960,"Radeon 9200 PRO / 9250"},
+    {0x5961,"Radeon 9200"},
+    {0x5962,"Radeon 9200"},
+    {0x5964,"Radeon 9200 SE"},
+    {0x5974,"Radeon Xpress 1100/1150"},
+    {0x5975,"Mobility Radeon Xpress 200"},
+    {0x5a41,"Radeon Xpress 200"},
+    {0x5a42,"Radeon Xpress 200M"},
+    {0x5a61,"Radeon Xpress 200/1100"},
+    {0x5a62,"Mobility Radeon Xpress 200M"},
+    {0x5b60,"Radeon X300"},
+    {0x5b62,"Radeon X600/X600 SE"},
+    {0x5b63,"Radeon X300/X550/X1050 Series"},
+    {0x5b70,"Radeon X300 SE"},
+    {0x5b72,"RV380 [Radeon X300/X550/X1050 Series] (Secondary)"},
+    {0x5b73,"RV370 [Radeon X300/X550/X1050 Series] (Secondary)"},
+    {0x5c61,"Mobility Radeon 9200 AGP"},
+    {0x5c63,"Mobility Radeon 9200 AGP"},
+    {0x5d44,"RV280 [Radeon 9200 SE] (Secondary)"},
+    {0x5d48,"Mobility Radeon X800 XT"},
+    {0x5d4a,"Mobility Radeon X800"},
+    {0x5d4d,"Radeon X850 XT Platinum Edition"},
+    {0x5d4e,"Radeon X850 SE"},
+    {0x5d4f,"Radeon X800 GTO"},
+    {0x5d52,"Radeon X850 XT"},
+    {0x5d57,"Radeon X800 XT"},
+    {0x5d6d,"R480 [Radeon X850 XT Platinum Edition] (Secondary)"},
+    {0x5d6f,"R480 [Radeon X800 GTO] (Secondary)"},
+    {0x5d72,"R480 [Radeon X850 XT] (Secondary)"},
+    {0x5d77,"R423 [Radeon X800 XT] (Secondary)"},
+    {0x5e49,"Radeon X700 Series"},
+    {0x5e4a,"Radeon X700 XT"},
+    {0x5e4b,"Radeon X700 PRO"},
+    {0x5e4c,"Radeon X700 SE"},
+    {0x5e4d,"Radeon X700"},
+    {0x5e4f,"Radeon X700"},
+    {0x5e6b,"RV410 [Radeon X700 PRO] (Secondary)"},
+    {0x5e6d,"RV410 [Radeon X700] (Secondary)"},
+    {0x5f57,"Radeon X800 XT"},
+    {0x6600,"Radeon HD 8670A/8670M/8750M / R7 M370"},
+    {0x6601,"Radeon HD 8730M"},
+    {0x6604,"Radeon R7 M265/M365X/M465"},
+    {0x6605,"Radeon R7 M260X"},
+    {0x6606,"Radeon HD 8790M"},
+    {0x6607,"Radeon HD 8530M / R5 M240"},
+    {0x6608,"FirePro W2100"},
+    {0x6609,"FirePro W2100 / Barco MXRT 2600"},
+    {0x6610,"Radeon HD 8670 / R5 340X OEM / R7 250/350/350X OEM"},
+    {0x6611,"Radeon HD 8570 / R5 430 OEM / R7 240/340/430 / Radeon 520 OEM"},
+    {0x6613,"Radeon R7 240/340 / Radeon 520"},
+    {0x6617,"Radeon R7 240"},
+    {0x6640,"FirePro M6100"},
+    {0x6641,"Radeon HD 8930M"},
+    {0x6646,"Radeon R9 M280X / FirePro W6150M"},
+    {0x6647,"Radeon R9 M270X/M280X"},
+    {0x6649,"FirePro W5100"},
+    {0x664d,"FirePro W5100 / Barco MXRT-5600"},
+    {0x6658,"Radeon R7 260X/360"},
+    {0x665c,"Radeon HD 7790/8770 / R7 360 / R9 260/360 OEM"},
+    {0x665d,"Radeon R7 200 Series"},
+    {0x665f,"Radeon R7 360 / R9 360 OEM"},
+    {0x6660,"Radeon HD 8670A/8670M/8690M / R5 M330 / M430 / Radeon 520 Mobile"},
+    {0x6663,"Radeon HD 8570A/8570M"},
+    {0x6664,"Radeon R5 M240"},
+    {0x6665,"Radeon R5 M230 / R7 M260DX / Radeon 520/610 Mobile"},
+    {0x6667,"Radeon R5 M230"},
+    {0x666f,"Radeon HD 8550M / R5 M230"},
+    {0x66a0,"Radeon Pro/Radeon Instinct"},
+    {0x66a1,"Radeon Pro VII/Radeon Instinct MI50"},
+    {0x66a2,"Vega 20"},
+    {0x66a3,"Radeon Pro Vega II/Radeon Pro Vega II Duo"},
+    {0x66a7,"Radeon Pro Vega 20"},
+    {0x66af,"Radeon VII"},
+    {0x6704,"FirePro V7900"},
+    {0x6707,"FirePro V5900"},
+    {0x6718,"Radeon HD 6970"},
+    {0x6719,"Radeon HD 6950"},
+    {0x671c,"Radeon HD 6990"},
+    {0x671d,"Radeon HD 6990"},
+    {0x671f,"Radeon HD 6930"},
+    {0x6720,"Radeon HD 6970M/6990M"},
+    {0x6738,"Radeon HD 6870"},
+    {0x6739,"Radeon HD 6850"},
+    {0x673e,"Radeon HD 6790"},
+    {0x6740,"Radeon HD 6730M/6770M/7690M XT"},
+    {0x6741,"Radeon HD 6630M/6650M/6750M/7670M/7690M"},
+    {0x6742,"Radeon HD 6610M/7610M"},
+    {0x6743,"Radeon E6760"},
+    {0x6749,"FirePro V4900"},
+    {0x674a,"FirePro V3900"},
+    {0x6750,"Radeon HD 6650A/7650A"},
+    {0x6751,"Radeon HD 7650A/7670A"},
+    {0x6758,"Radeon HD 6670/7670"},
+    {0x6759,"Radeon HD 6570/7570/8550 / R5 230"},
+    {0x675b,"Radeon HD 7600 Series"},
+    {0x675d,"Radeon HD 7570"},
+    {0x675f,"Radeon HD 5570/6510/7510/8510"},
+    {0x6760,"Radeon HD 6400M/7400M Series"},
+    {0x6761,"Radeon HD 6430M"},
+    {0x6763,"Radeon E6460"},
+    {0x6764,"Radeon HD 6400M Series"},
+    {0x6765,"Radeon HD 6400M Series"},
+    {0x6770,"Radeon HD 6450A/7450A"},
+    {0x6771,"Radeon HD 8490 / R5 235X OEM"},
+    {0x6772,"Radeon HD 7450A"},
+    {0x6778,"Radeon HD 7470/8470 / R5 235/310 OEM"},
+    {0x6779,"Radeon HD 6450/7450/8450 / R5 230 OEM"},
+    {0x677b,"Radeon HD 7450"},
+    {0x6780,"FirePro W9000"},
+    {0x6784,"FirePro Series Graphics Adapter"},
+    {0x6788,"FirePro Series Graphics Adapter"},
+    {0x678a,"FirePro Series"},
+    {0x6798,"Radeon HD 7970/8970 OEM / R9 280X"},
+    {0x679a,"Radeon HD 7950/8950 OEM / R9 280"},
+    {0x679b,"Radeon HD 7990/8990 OEM"},
+    {0x679e,"Radeon HD 7870 XT"},
+    {0x67a0,"FirePro W9100"},
+    {0x67a1,"FirePro W8100"},
+    {0x67b0,"Radeon R9 290X/390X"},
+    {0x67b1,"Radeon R9 290/390"},
+    {0x67b8,"Radeon R9 290X Engineering Sample"},
+    {0x67b9,"Radeon R9 295X2"},
+    {0x67c0,"Radeon Pro WX 7100 Mobile"},
+    {0x67c2,"Radeon Pro V7300X / V7350x2"},
+    {0x67c4,"Radeon Pro WX 7100"},
+    {0x67c7,"Radeon Pro WX 5100"},
+    {0x67d0,"Radeon Pro V7300X / V7350x2"},
+    {0x67d4,"Radeon Pro WX 7100 / Barco MXRT-8700"},
+    {0x67d7,"Radeon Pro WX 5100 / Barco MXRT-6700"},
+    {0x67df,"Radeon RX 470/480/570/570X/580/580X/590"},
+    {0x67e0,"Radeon Pro WX 4170"},
+    {0x67e3,"Radeon Pro WX 4100"},
+    {0x67e8,"Radeon Pro WX 4130/4150"},
+    {0x67eb,"Radeon Pro V5300X"},
+    {0x67ef,"Radeon RX 460/560D / Pro 450/455/460/555/555X/560/560X"},
+    {0x67ff,"Radeon RX 550 640SP / RX 560/560X"},
+    {0x6800,"Radeon HD 7970M"},
+    {0x6801,"Radeon HD 8970M"},
+    {0x6808,"FirePro W7000"},
+    {0x6809,"FirePro W5000"},
+    {0x6810,"Radeon R7 370 / R9 270X/370X"},
+    {0x6811,"Radeon R7 370 / R9 270/370 OEM"},
+    {0x6818,"Radeon HD 7870 GHz Edition"},
+    {0x6819,"Radeon HD 7850 / R7 265 / R9 270 1024SP"},
+    {0x6820,"Radeon HD 8890M / R9 M275X/M375X"},
+    {0x6821,"Radeon HD 8870M / R9 M270X/M370X"},
+    {0x6822,"Radeon E8860"},
+    {0x6823,"Radeon HD 8850M / R9 M265X"},
+    {0x6825,"Radeon HD 7870M"},
+    {0x6826,"Radeon HD 7700M Series"},
+    {0x6827,"Radeon HD 7850M/8850M"},
+    {0x6828,"FirePro W600"},
+    {0x682b,"Radeon HD 8830M / R7 250 / R7 M465X"},
+    {0x682c,"FirePro W4100"},
+    {0x682d,"FirePro M4000"},
+    {0x682f,"Radeon HD 7730M"},
+    {0x6835,"Radeon R9 255 OEM"},
+    {0x6837,"Radeon HD 7730/8730"},
+    {0x683d,"Radeon HD 7770/8760 / R7 250X"},
+    {0x683f,"Radeon HD 7750/8740 / R7 250E"},
+    {0x6840,"Radeon HD 7500M/7600M Series"},
+    {0x6841,"Radeon HD 7550M/7570M/7650M"},
+    {0x6842,"Radeon HD 7000M Series"},
+    {0x6843,"Radeon HD 7670M"},
+    {0x6860,"Instinct MI25/MI25x2/V340/V320"},
+    {0x6861,"Radeon PRO WX 9100"},
+    {0x6862,"Radeon PRO SSG"},
+    {0x6863,"Radeon Vega Frontier Edition"},
+    {0x6864,"Radeon Pro V340/Instinct MI25x2"},
+    {0x6867,"Radeon Pro Vega 56"},
+    {0x6868,"Radeon PRO WX 8100/8200"},
+    {0x6869,"Radeon Pro Vega 48"},
+    {0x686a,"Vega 10 LEA"},
+    {0x686b,"Radeon Pro Vega 64X"},
+    {0x686c,"Instinct MI25 MxGPU/MI25x2 MxGPU/V340 MxGPU/V340L MxGPU"},
+    {0x686d,"Vega 10 GLXTA"},
+    {0x686e,"Vega 10 GLXLA"},
+    {0x687f,"Radeon RX Vega 56/64"},
+    {0x6880,"Radeon HD 6550M"},
+    {0x6888,"FirePro V8800"},
+    {0x6889,"FirePro V7800"},
+    {0x688a,"FirePro V9800"},
+    {0x6898,"Radeon HD 5870"},
+    {0x6899,"Radeon HD 5850"},
+    {0x689b,"Radeon HD 6800 Series"},
+    {0x689c,"Radeon HD 5970"},
+    {0x689d,"Radeon HD 5970"},
+    {0x689e,"Radeon HD 5830"},
+    {0x68a0,"Mobility Radeon HD 5870"},
+    {0x68a1,"Mobility Radeon HD 5850"},
+    {0x68a8,"Radeon HD 6850M/6870M"},
+    {0x68a9,"FirePro V5800"},
+    {0x68b8,"Radeon HD 5770"},
+    {0x68b9,"Radeon HD 5670 640SP Edition"},
+    {0x68ba,"Radeon HD 6770"},
+    {0x68be,"Radeon HD 5750"},
+    {0x68bf,"Radeon HD 6750"},
+    {0x68c0,"Mobility Radeon HD 5730 / 6570M"},
+    {0x68c1,"Mobility Radeon HD 5650/5750 / 6530M/6550M"},
+    {0x68c7,"Mobility Radeon HD 5570/6550A"},
+    {0x68c8,"FirePro V4800"},
+    {0x68c9,"FirePro V3800"},
+    {0x68d8,"Radeon HD 5670/5690/5730"},
+    {0x68d9,"Radeon HD 5550/5570/5630/6510/6610/7570"},
+    {0x68da,"Radeon HD 5550/5570/5630/6390/6490/7570"},
+    {0x68e0,"Mobility Radeon HD 5430/5450/5470"},
+    {0x68e1,"Mobility Radeon HD 5430"},
+    {0x68e4,"Radeon HD 6370M/7370M"},
+    {0x68e5,"Radeon HD 6330M"},
+    {0x68e9,"ATI FirePro (FireGL) Graphics Adapter"},
+    {0x68f1,"FirePro 2460"},
+    {0x68f2,"FirePro 2270"},
+    {0x68f8,"Radeon HD 7300 Series"},
+    {0x68f9,"Radeon HD 5000/6000/7350/8350 Series"},
+    {0x68fa,"Radeon HD 7350/8350 / R5 220"},
+    {0x6900,"Radeon R7 M260/M265 / M340/M360 / M440/M445 / 530/535 / 620/625 Mobile"},
+    {0x6901,"Radeon R5 M255"},
+    {0x6907,"Radeon R5 M315"},
+    {0x6920,"Radeon R9 M395/ M395X Mac Edition"},
+    {0x6921,"Radeon R9 M295X / M390X"},
+    {0x6929,"FirePro S7150"},
+    {0x692b,"FirePro W7100"},
+    {0x692f,"FirePro S7150V"},
+    {0x6930,"Radeon R9 380 4GB"},
+    {0x6938,"Radeon R9 380X / R9 M295X"},
+    {0x6939,"Radeon R9 285/380"},
+    {0x693b,"FirePro W7100 / Barco MXRT-7600"},
+    {0x694c,"Radeon RX Vega M GH"},
+    {0x694e,"Radeon RX Vega M GL"},
+    {0x694f,"Radeon Pro WX Vega M GL"},
+    {0x6981,"Radeon PRO WX 3200"},
+    {0x6985,"Radeon PRO WX 3100"},
+    {0x6987,"Radeon 540X/550X/630 / RX 640 / E9171 MCM"},
+    {0x698f,"Radeon PRO WX 3100 / Barco MXRT 4700"},
+    {0x6995,"Radeon PRO WX 2100"},
+    {0x699f,"Radeon 540/540X/550/550X / RX 540X/550/550X"},
+    {0x69a0,"Vega 12"},
+    {0x69a1,"Vega 12"},
+    {0x69a2,"Vega 12"},
+    {0x69a3,"Vega 12"},
+    {0x69af,"Radeon Pro Vega 20"},
+    {0x6fdf,"Radeon RX 580 2048SP"},
+    {0x7100,"Radeon X1800 XT"},
+    {0x7101,"Mobility Radeon X1800 XT"},
+    {0x7102,"Mobility Radeon X1800"},
+    {0x7109,"Radeon X1800 XL"},
+    {0x710a,"Radeon X1800 GTO"},
+    {0x710b,"Radeon X1800 GTO"},
+    {0x7120,"R520 [Radeon X1800] (Secondary)"},
+    {0x7129,"R520 [Radeon X1800] (Secondary)"},
+    {0x7140,"Radeon X1300/X1550/X1600 Series"},
+    {0x7142,"Radeon X1300/X1550 Series"},
+    {0x7143,"Radeon X1300/X1550 Series"},
+    {0x7145,"Mobility Radeon X1400"},
+    {0x7146,"Radeon X1300/X1550"},
+    {0x7147,"Radeon X1550 64-bit"},
+    {0x7149,"Mobility Radeon X1300"},
+    {0x714a,"Mobility Radeon X1300"},
+    {0x715f,"Radeon X1550 64-bit"},
+    {0x7162,"RV515 PRO [Radeon X1300/X1550 Series] (Secondary)"},
+    {0x7163,"RV505 [Radeon X1550 Series] (Secondary)"},
+    {0x7166,"RV515 [Radeon X1300/X1550 Series] (Secondary)"},
+    {0x7167,"RV515 [Radeon X1550 64-bit] (Secondary)"},
+    {0x7181,"Radeon X1600/X1650 Series"},
+    {0x7183,"Radeon X1300/X1550 Series"},
+    {0x7186,"Mobility Radeon X1450"},
+    {0x7187,"Radeon X1300/X1550 Series"},
+    {0x7188,"Mobility Radeon X2300"},
+    {0x718a,"Mobility Radeon X2300"},
+    {0x718b,"Mobility Radeon X1350"},
+    {0x718c,"Mobility Radeon X1350"},
+    {0x718d,"Mobility Radeon X1450"},
+    {0x7193,"Radeon X1550 Series"},
+    {0x7196,"Mobility Radeon X1350"},
+    {0x719f,"Radeon X1550 Series"},
+    {0x71a0,"RV516 [Radeon X1300/X1550 Series] (Secondary)"},
+    {0x71a1,"RV516 [Radeon X1600/X1650 Series] (Secondary)"},
+    {0x71a3,"RV516 [Radeon X1300/X1550 Series] (Secondary)"},
+    {0x71a7,"RV516 [Radeon X1300/X1550 Series] (Secondary)"},
+    {0x71c0,"Radeon X1600 XT/X1650 GTO"},
+    {0x71c1,"Radeon X1650 PRO"},
+    {0x71c2,"Radeon X1600 PRO"},
+    {0x71c3,"Radeon X1600 PRO"},
+    {0x71c5,"Mobility Radeon X1600"},
+    {0x71c6,"Radeon X1600/X1650 PRO"},
+    {0x71c7,"Radeon X1650 PRO"},
+    {0x71ce,"Radeon X1300 XT/X1600 PRO"},
+    {0x71d5,"Mobility Radeon X1700"},
+    {0x71d6,"Mobility Radeon X1700"},
+    {0x71de,"Mobility Radeon X1700/X2500"},
+    {0x71e0,"RV530 [Radeon X1600] (Secondary)"},
+    {0x71e1,"RV535 [Radeon X1650 PRO] (Secondary)"},
+    {0x71e2,"RV530 [Radeon X1600] (Secondary)"},
+    {0x71e6,"RV530 [Radeon X1650] (Secondary)"},
+    {0x71e7,"RV535 [Radeon X1650 PRO] (Secondary)"},
+    {0x7210,"Mobility Radeon HD 2300"},
+    {0x7211,"Mobility Radeon X2300 HD"},
+    {0x7240,"Radeon X1950 XTX"},
+    {0x7244,"Radeon X1950 XT"},
+    {0x7248,"Radeon X1950"},
+    {0x7249,"Radeon X1900 XT"},
+    {0x724b,"Radeon X1900 GT"},
+    {0x7269,"R580 [Radeon X1900 XT] (Secondary)"},
+    {0x726b,"R580 [Radeon X1900 GT] (Secondary)"},
+    {0x7280,"Radeon X1950 PRO"},
+    {0x7288,"Radeon X1950 GT"},
+    {0x7291,"Radeon X1650 XT"},
+    {0x7293,"Radeon X1650 GT"},
+    {0x72a0,"RV570 [Radeon X1950 PRO] (Secondary)"},
+    {0x72a8,"RV570 [Radeon X1950 GT] (Secondary)"},
+    {0x72b1,"RV560 [Radeon X1650 XT] (Secondary)"},
+    {0x72b3,"RV560 [Radeon X1650 GT] (Secondary)"},
+    {0x7300,"Radeon R9 FURY / NANO Series"},
+    {0x7310,"Radeon Pro W5700X"},
+    {0x7312,"Radeon Pro W5700"},
+    {0x7314,"Navi 10 USB"},
+    {0x7319,"Radeon Pro 5700 XT"},
+    {0x731b,"Radeon Pro 5700"},
+    {0x731f,"Radeon RX 5600 OEM/5600 XT / 5700/5700 XT"},
+    {0x7340,"Radeon RX 5500/5500M / Pro 5300/5300M/5500M"},
+    {0x7341,"Radeon Pro W5500"},
+    {0x7347,"Radeon Pro W5500M"},
+    {0x734f,"Radeon Pro W5300M"},
+    {0x7360,"Radeon Pro 5600M/V520/BC-160"},
+    {0x7362,"Radeon Pro V520/V540"},
+    {0x738c,"Instinct MI100"},
+    {0x738e,"Instinct MI100"},
+    {0x73a1,"Radeon Pro V620"},
+    {0x73a2,"Radeon Pro W6900X"},
+    {0x73a3,"Radeon PRO W6800"},
+    {0x73a4,"Navi 21 USB"},
+    {0x73a5,"Radeon RX 6950 XT"},
+    {0x73ab,"Radeon Pro W6800X/Radeon Pro W6800X Duo"},
+    {0x73ae,"Radeon Pro V620 MxGPU"},
+    {0x73af,"Radeon RX 6900 XT"},
+    {0x73bf,"Radeon RX 6800/6800 XT / 6900 XT"},
+    {0x73c3,"Navi 22"},
+    {0x73c4,"Navi 22 USB"},
+    {0x73ce,"Navi 22-XL SRIOV MxGPU"},
+    {0x73df,"Radeon RX 6700/6700 XT/6750 XT / 6800M/6850M XT"},
+    {0x73e0,"Navi 23"},
+    {0x73e1,"Radeon PRO W6600M"},
+    {0x73e3,"Radeon PRO W6600"},
+    {0x73e4,"Navi 23 USB"},
+    {0x73ef,"Radeon RX 6650 XT / 6700S / 6800S"},
+    {0x73f0,"Radeon RX 7600M XT"},
+    {0x73ff,"Radeon RX 6600/6600 XT/6600M"},
+    {0x7408,"Instinct MI250X"},
+    {0x740c,"Instinct MI250X/MI250"},
+    {0x740f,"Instinct MI210"},
+    {0x7421,"Radeon PRO W6500M"},
+    {0x7422,"Radeon PRO W6400"},
+    {0x7423,"Radeon PRO W6300/W6300M"},
+    {0x7424,"Radeon RX 6300"},
+    {0x743f,"Radeon RX 6400/6500 XT/6500M"},
+    {0x7446,"Navi 31 USB"},
+    {0x7448,"Radeon Pro W7900"},
+    {0x7449,"Radeon Pro W7800 48GB"},
+    {0x744a,"Radeon Pro W7900 Dual Slot"},
+    {0x744b,"Radeon Pro W7900D"},
+    {0x744c,"Radeon RX 7900 XT/7900 XTX/7900 GRE/7900M"},
+    {0x745e,"Radeon Pro W7800"},
+    {0x7460,"AMD Radeon PRO V710"},
+    {0x7461,"AMD Radeon PRO V710"},
+    {0x7470,"Radeon PRO W7700"},
+    {0x747e,"Radeon RX 7700 XT / 7800 XT"},
+    {0x7480,"Radeon RX 7600/7600 XT/7600M XT/7600S/7700S / PRO W7600"},
+    {0x7481,"Steam Machine"},
+    {0x7483,"Radeon RX 7600M/7600M XT"},
+    {0x7487,"Radeon Graphics"},
+    {0x7489,"Radeon Pro W7500"},
+    {0x748b,"Radeon Graphics"},
+    {0x7499,"Radeon RX 7400/7300/Pro W7400"},
+    {0x749f,"Radeon RX 7500"},
+    {0x74a0,"Instinct MI300A"},
+    {0x74a1,"Instinct MI300X"},
+    {0x74a2,"Instinct MI308X"},
+    {0x74a5,"Instinct MI325X"},
+    {0x74a9,"Instinct MI300X HF"},
+    {0x74b5,"Instinct MI300X VF"},
+    {0x74b9,"Instinct MI325X VF"},
+    {0x74bd,"Instinct MI300X HF"},
+    {0x7550,"Radeon RX 9070/9070 XT/9070 GRE"},
+    {0x7551,"Radeon AI PRO R9700"},
+    {0x7590,"Radeon RX 9050 / 9060 XT"},
+    {0x75a0,"Instinct MI350X"},
+    {0x75a3,"Instinct MI355X"},
+    {0x75a8,"Instinct MI350P"},
+    {0x7834,"Radeon 9100 PRO/XT IGP"},
+    {0x7835,"Mobility Radeon 9000 IGP"},
+    {0x791e,"Radeon X1200"},
+    {0x791f,"Radeon Xpress 1200/1250/1270"},
+    {0x793f,"RS690M [Radeon Xpress 1200/1250/1270] (Secondary)"},
+    {0x7941,"Radeon Xpress 1250"},
+    {0x7942,"Radeon Xpress 1250"},
+    {0x796e,"Radeon 2100"},
+    {0x9400,"Radeon HD 2900 PRO/XT"},
+    {0x9401,"Radeon HD 2900 XT"},
+    {0x9403,"Radeon HD 2900 PRO"},
+    {0x9405,"Radeon HD 2900 GT"},
+    {0x9440,"Radeon HD 4870"},
+    {0x9441,"Radeon HD 4870 X2"},
+    {0x9442,"Radeon HD 4850"},
+    {0x9443,"Radeon HD 4850 X2"},
+    {0x9444,"FirePro V8750"},
+    {0x9446,"FirePro V7760"},
+    {0x944a,"Mobility Radeon HD 4850"},
+    {0x944b,"Mobility Radeon HD 4850 X2"},
+    {0x944c,"Radeon HD 4830"},
+    {0x944e,"Radeon HD 4710"},
+    {0x9456,"FirePro V8700"},
+    {0x945a,"Mobility Radeon HD 4870"},
+    {0x9460,"Radeon HD 4890"},
+    {0x9462,"Radeon HD 4860"},
+    {0x946a,"FirePro M7750"},
+    {0x9480,"Mobility Radeon HD 4650/5165"},
+    {0x9488,"Mobility Radeon HD 4670"},
+    {0x9490,"Radeon HD 4670"},
+    {0x9491,"Radeon E4690"},
+    {0x9495,"Radeon HD 4600 AGP Series"},
+    {0x9498,"Radeon HD 4650"},
+    {0x949c,"FirePro V7750"},
+    {0x949e,"FirePro V5700"},
+    {0x949f,"FirePro V3750"},
+    {0x94a0,"Mobility Radeon HD 4830"},
+    {0x94a1,"Mobility Radeon HD 4860"},
+    {0x94a3,"FirePro M7740"},
+    {0x94b3,"Radeon HD 4770"},
+    {0x94b4,"Radeon HD 4750"},
+    {0x94c1,"Radeon HD 2400 PRO/XT"},
+    {0x94c3,"Radeon HD 2400 PRO"},
+    {0x94c4,"Radeon HD 2400 PRO AGP"},
+    {0x94c5,"Radeon HD 2400 LE"},
+    {0x94c7,"Radeon HD 2350"},
+    {0x94c8,"Mobility Radeon HD 2400 XT"},
+    {0x94c9,"Mobility Radeon HD 2400"},
+    {0x94cb,"Radeon E2400"},
+    {0x94cc,"Radeon HD 2400 PRO PCI"},
+    {0x9500,"Radeon HD 3850 X2"},
+    {0x9501,"Radeon HD 3870"},
+    {0x9504,"Mobility Radeon HD 3850"},
+    {0x9505,"Radeon HD 3690/3850"},
+    {0x9506,"Mobility Radeon HD 3850 X2"},
+    {0x9507,"Radeon HD 3830"},
+    {0x9508,"Mobility Radeon HD 3870"},
+    {0x9509,"Mobility Radeon HD 3870 X2"},
+    {0x950f,"Radeon HD 3870 X2"},
+    {0x9513,"Radeon HD 3850 X2"},
+    {0x9515,"Radeon HD 3850 AGP"},
+    {0x9540,"Radeon HD 4550"},
+    {0x954f,"Radeon HD 4350/4550"},
+    {0x9552,"Mobility Radeon HD 4330/4350/4550"},
+    {0x9553,"Mobility Radeon HD 4530/4570/5145/530v/540v/545v"},
+    {0x9555,"Mobility Radeon HD 4350/4550/530v/540v/545v / FirePro RG220"},
+    {0x9557,"FirePro RG220"},
+    {0x955f,"Mobility Radeon HD 4330"},
+    {0x9580,"Radeon HD 2600 PRO"},
+    {0x9581,"Mobility Radeon HD 2600"},
+    {0x9583,"Mobility Radeon HD 2600 XT/2700"},
+    {0x9586,"Radeon HD 2600 XT AGP"},
+    {0x9587,"Radeon HD 2600 PRO AGP"},
+    {0x9588,"Radeon HD 2600 XT"},
+    {0x9589,"Radeon HD 2600 PRO"},
+    {0x958a,"Radeon HD 2600 X2"},
+    {0x958b,"Mobility Radeon HD 2600 XT"},
+    {0x9591,"Mobility Radeon HD 3650"},
+    {0x9593,"Mobility Radeon HD 3670"},
+    {0x9596,"Radeon HD 3650 AGP"},
+    {0x9597,"Radeon HD 3650 AGP"},
+    {0x9598,"Radeon HD 3650/3750/4570/4580"},
+    {0x9599,"Radeon HD 3650 AGP"},
+    {0x95c0,"Radeon HD 3470"},
+    {0x95c2,"Mobility Radeon HD 3410/3430"},
+    {0x95c4,"Mobility Radeon HD 3450/3470"},
+    {0x95c5,"Radeon HD 3450"},
+    {0x95c6,"Radeon HD 3450 AGP"},
+    {0x95c9,"Radeon HD 3450 PCI"},
+    {0x95cc,"FirePro V3700"},
+    {0x95cd,"FirePro 2450"},
+    {0x95cf,"FirePro 2260"},
+    {0x9610,"Radeon HD 3200"},
+    {0x9611,"Radeon 3100"},
+    {0x9612,"Mobility Radeon HD 3200"},
+    {0x9613,"Mobility Radeon HD 3100"},
+    {0x9614,"Radeon HD 3300"},
+    {0x9615,"Radeon HD 3200"},
+    {0x9616,"Radeon 3000"},
+    {0x9640,"Radeon HD 6550D"},
+    {0x9641,"Radeon HD 6620G"},
+    {0x9642,"Radeon HD 6370D"},
+    {0x9643,"Radeon HD 6380G"},
+    {0x9644,"Radeon HD 6410D"},
+    {0x9645,"Radeon HD 6410D"},
+    {0x9647,"Radeon HD 6520G"},
+    {0x9648,"Radeon HD 6480G"},
+    {0x9649,"Radeon HD 6480G"},
+    {0x964a,"Radeon HD 6530D"},
+    {0x9710,"Radeon HD 4200"},
+    {0x9712,"Mobility Radeon HD 4225/4250"},
+    {0x9713,"Mobility Radeon HD 4100"},
+    {0x9714,"Radeon HD 4290"},
+    {0x9715,"Radeon HD 4250"},
+    {0x9802,"Radeon HD 6310"},
+    {0x9803,"Radeon HD 6310"},
+    {0x9804,"Radeon HD 6250"},
+    {0x9805,"Radeon HD 6250"},
+    {0x9806,"Radeon HD 6320"},
+    {0x9807,"Radeon HD 6290"},
+    {0x9808,"Radeon HD 7340"},
+    {0x9809,"Radeon HD 7310"},
+    {0x980a,"Radeon HD 7290"},
+    {0x9830,"Radeon HD 8400 / R3 Series"},
+    {0x9831,"Radeon HD 8400E"},
+    {0x9832,"Radeon HD 8330"},
+    {0x9833,"Radeon HD 8330E"},
+    {0x9834,"Radeon HD 8210"},
+    {0x9835,"Radeon HD 8310E"},
+    {0x9836,"Radeon HD 8280 / R3 Series"},
+    {0x9837,"Radeon HD 8280E"},
+    {0x9838,"Radeon HD 8240 / R3 Series"},
+    {0x9839,"Radeon HD 8180"},
+    {0x983d,"Radeon HD 8250/8280G"},
+    {0x9850,"Radeon R2/R3 Graphics"},
+    {0x9851,"Radeon R4/R5 Graphics"},
+    {0x9852,"Radeon R2 Graphics"},
+    {0x9853,"Radeon R2 Graphics"},
+    {0x9854,"Radeon R3E Graphics"},
+    {0x9855,"Radeon R6 Graphics"},
+    {0x9856,"Radeon R1E/R2E Graphics"},
+    {0x9857,"Radeon APU XX-2200M with R2 Graphics"},
+    {0x9874,"Radeon R5/R6/R7 Graphics"},
+    {0x98e4,"Radeon R2/R3/R4/R5 Graphics"},
+    {0x9900,"Radeon HD 7660G"},
+    {0x9901,"Radeon HD 7660D"},
+    {0x9903,"Radeon HD 7640G"},
+    {0x9904,"Radeon HD 7560D"},
+    {0x9905,"FirePro A300"},
+    {0x9906,"FirePro A320"},
+    {0x9907,"Radeon HD 7620G"},
+    {0x9908,"Radeon HD 7600G"},
+    {0x9909,"Radeon HD 7500G"},
+    {0x990a,"Radeon HD 7500G"},
+    {0x990b,"Radeon HD 8650G"},
+    {0x990c,"Radeon HD 8670D"},
+    {0x990d,"Radeon HD 8550G"},
+    {0x990e,"Radeon HD 8570D"},
+    {0x990f,"Radeon HD 8610G"},
+    {0x9910,"Radeon HD 7660G"},
+    {0x9913,"Radeon HD 7640G"},
+    {0x9917,"Radeon HD 7620G"},
+    {0x9918,"Radeon HD 7600G"},
+    {0x9919,"Radeon HD 7500G"},
+    {0x9990,"Radeon HD 7520G"},
+    {0x9991,"Radeon HD 7540D"},
+    {0x9992,"Radeon HD 7420G"},
+    {0x9993,"Radeon HD 7480D"},
+    {0x9994,"Radeon HD 7400G"},
+    {0x9995,"Radeon HD 8450G"},
+    {0x9996,"Radeon HD 8470D"},
+    {0x9997,"Radeon HD 8350G"},
+    {0x9998,"Radeon HD 8370D"},
+    {0x9999,"Radeon HD 8510G"},
+    {0x999a,"Radeon HD 8410G"},
+    {0x999b,"Radeon HD 8310G"},
+    {0x999c,"Radeon HD 8650D"},
+    {0x999d,"Radeon HD 8550D"},
+    {0x99a0,"Radeon HD 7520G"},
+    {0x99a2,"Radeon HD 7420G"},
+    {0x99a4,"Radeon HD 7400G"},
+};
+
+
+// ---- curated NVIDIA: clearer names than pci.ids gives ----------------------
+static const PciName NVIDIA_GPU_NEW[] = {
+    // Grace-Blackwell superchip, the GPU inside DGX Spark
+    {0x2e12,"GB10 Grace Blackwell (DGX Spark)"},
+    // Jetson AGX Thor: on JetPack 7 the GPU is a PCI device on the open-RM stack
+    {0x2b00,"Jetson AGX Thor (GB10B)"},
+};
+
+// Generated from upstream pci.ids 2026.08.22: Fermi (2010) and newer - the generation floor NVML itself supports.
+// Consulted when the vendor runtime is absent; a name here beats a stale
+// installed /usr/share/hwdata/pci.ids, which can lag new silicon by a year.
+static const PciName NVIDIA_GPU_IDS[] = {
+    {0x06c0,"GeForce GTX 480"},
+    {0x06c4,"GeForce GTX 465"},
+    {0x06ca,"GeForce GTX 480M"},
+    {0x06cb,"GeForce GTX 480"},
+    {0x06cd,"GeForce GTX 470"},
+    {0x06d0,"GF100GL"},
+    {0x06d1,"Tesla C2050 / C2070"},
+    {0x06d2,"Tesla M2070"},
+    {0x06d8,"Quadro 6000"},
+    {0x06d9,"Quadro 5000"},
+    {0x06da,"Quadro 5000M"},
+    {0x06dc,"Quadro 6000"},
+    {0x06dd,"Quadro 4000"},
+    {0x06de,"Tesla T20 Processor"},
+    {0x06df,"Tesla M2070-Q"},
+    {0x06e0,"GeForce 9300 GE"},
+    {0x06e1,"GeForce 9300 GS"},
+    {0x06e2,"GeForce 8400"},
+    {0x06e3,"GeForce 8300 GS"},
+    {0x06e4,"GeForce 8400 GS Rev. 2"},
+    {0x06e5,"GeForce 9300M GS"},
+    {0x06e6,"GeForce G 100"},
+    {0x06e7,"GeForce 9300 SE"},
+    {0x06e8,"GeForce 9200M GS"},
+    {0x06e9,"GeForce 9300M GS"},
+    {0x06ea,"Quadro NVS 150M"},
+    {0x06eb,"Quadro NVS 160M"},
+    {0x06ec,"GeForce G 105M"},
+    {0x06ed,"GeForce 9600 GT / 9800 GT"},
+    {0x06ee,"GeForce 9600 GT / 9800 GT / GT 240"},
+    {0x06ef,"GeForce G 103M"},
+    {0x06f1,"GeForce G 105M"},
+    {0x06f8,"Quadro NVS 420"},
+    {0x06f9,"Quadro FX 370 LP"},
+    {0x06fa,"Quadro NVS 450"},
+    {0x06fb,"Quadro FX 370M"},
+    {0x06fd,"Quadro NVS 295"},
+    {0x06ff,"HICx16 + Graphics"},
+    {0x0759,"MCP78S [GeForce 8200] IDE"},
+    {0x0840,"GeForce 8200M"},
+    {0x0844,"GeForce 9100M G"},
+    {0x0845,"GeForce 8200M G"},
+    {0x0846,"GeForce 9200"},
+    {0x0847,"GeForce 9100"},
+    {0x0848,"GeForce 8300"},
+    {0x0849,"GeForce 8200"},
+    {0x084b,"GeForce 8200"},
+    {0x0860,"GeForce 9300"},
+    {0x0861,"GeForce 9400"},
+    {0x0862,"GeForce 9400M G"},
+    {0x0863,"GeForce 9400M"},
+    {0x0864,"GeForce 9300"},
+    {0x0865,"GeForce 9300 / ION"},
+    {0x0866,"GeForce 9400M G"},
+    {0x0867,"GeForce 9400"},
+    {0x0869,"GeForce 9400"},
+    {0x086a,"GeForce 9400"},
+    {0x086d,"GeForce 9200"},
+    {0x086e,"GeForce 9100M G"},
+    {0x086f,"GeForce 8200M G"},
+    {0x0870,"GeForce 9400M"},
+    {0x0871,"GeForce 9200"},
+    {0x0872,"GeForce G102M"},
+    {0x0873,"GeForce G102M"},
+    {0x0874,"ION"},
+    {0x0876,"GeForce 9400M / ION"},
+    {0x087a,"GeForce 9400"},
+    {0x087d,"ION"},
+    {0x087e,"ION LE"},
+    {0x087f,"ION LE"},
+    {0x08a0,"GeForce 320M"},
+    {0x08a2,"GeForce 320M"},
+    {0x08a3,"GeForce 320M"},
+    {0x08a4,"GeForce 320M"},
+    {0x08a5,"GeForce 320M"},
+    {0x0a20,"GeForce GT 220"},
+    {0x0a21,"GeForce GT 330M"},
+    {0x0a22,"GeForce 315"},
+    {0x0a23,"GeForce 210"},
+    {0x0a24,"GeForce 405"},
+    {0x0a26,"GeForce 405"},
+    {0x0a27,"GeForce 405"},
+    {0x0a28,"GeForce GT 230M"},
+    {0x0a29,"GeForce GT 330M"},
+    {0x0a2a,"GeForce GT 230M"},
+    {0x0a2b,"GeForce GT 330M"},
+    {0x0a2c,"NVS 5100M"},
+    {0x0a2d,"GeForce GT 320M"},
+    {0x0a30,"GeForce 505"},
+    {0x0a32,"GeForce GT 415"},
+    {0x0a34,"GeForce GT 240M"},
+    {0x0a35,"GeForce GT 325M"},
+    {0x0a38,"Quadro 400"},
+    {0x0a3c,"Quadro FX 880M"},
+    {0x0a60,"GeForce G210"},
+    {0x0a62,"GeForce 205"},
+    {0x0a63,"GeForce 310"},
+    {0x0a64,"ION"},
+    {0x0a65,"GeForce 210"},
+    {0x0a66,"GeForce 310"},
+    {0x0a67,"GeForce 315"},
+    {0x0a68,"GeForce G 105M"},
+    {0x0a69,"GeForce G 105M"},
+    {0x0a6a,"NVS 2100M"},
+    {0x0a6c,"NVS 3100M"},
+    {0x0a6e,"GeForce 305M"},
+    {0x0a6f,"ION"},
+    {0x0a70,"GeForce 310M"},
+    {0x0a71,"GeForce 305M"},
+    {0x0a72,"GeForce 310M"},
+    {0x0a73,"GeForce 305M"},
+    {0x0a74,"GeForce G210M"},
+    {0x0a75,"GeForce 310M"},
+    {0x0a76,"ION 2"},
+    {0x0a78,"Quadro FX 380 LP"},
+    {0x0a7a,"GeForce 315M"},
+    {0x0a7b,"GeForce 505"},
+    {0x0a7c,"Quadro FX 380M"},
+    {0x0ab8,"MCP79 AHCI Controller"},
+    {0x0ab9,"MCP79 AHCI Controller"},
+    {0x0aba,"MCP79 AHCI Controller"},
+    {0x0abb,"MCP79 AHCI Controller"},
+    {0x0ad4,"MCP78S [GeForce 8200] AHCI Controller"},
+    {0x0ca0,"GeForce GT 330"},
+    {0x0ca2,"GeForce GT 320"},
+    {0x0ca3,"GeForce GT 240"},
+    {0x0ca4,"GeForce GT 340"},
+    {0x0ca5,"GeForce GT 220"},
+    {0x0ca7,"GeForce GT 330"},
+    {0x0ca8,"GeForce GTS 260M"},
+    {0x0ca9,"GeForce GTS 250M"},
+    {0x0cac,"GeForce GT 220/315"},
+    {0x0caf,"GeForce GT 335M"},
+    {0x0cb0,"GeForce GTS 350M"},
+    {0x0cb1,"GeForce GTS 360M"},
+    {0x0cbc,"Quadro FX 1800M"},
+    {0x0dc0,"GeForce GT 440"},
+    {0x0dc4,"GeForce GTS 450"},
+    {0x0dc5,"GeForce GTS 450 OEM"},
+    {0x0dc6,"GeForce GTS 450 OEM"},
+    {0x0dcd,"GeForce GT 555M"},
+    {0x0dce,"GeForce GT 555M"},
+    {0x0dd1,"GeForce GTX 460M"},
+    {0x0dd2,"GeForce GT 445M"},
+    {0x0dd3,"GeForce GT 435M"},
+    {0x0dd6,"GeForce GT 550M"},
+    {0x0dd8,"Quadro 2000"},
+    {0x0dda,"Quadro 2000M"},
+    {0x0de0,"GeForce GT 440"},
+    {0x0de1,"GeForce GT 430"},
+    {0x0de2,"GeForce GT 420"},
+    {0x0de3,"GeForce GT 635M"},
+    {0x0de4,"GeForce GT 520"},
+    {0x0de5,"GeForce GT 530"},
+    {0x0de7,"GeForce GT 610"},
+    {0x0de8,"GeForce GT 620M"},
+    {0x0de9,"GeForce GT 620M/630M/635M/640M LE"},
+    {0x0dea,"GeForce 610M"},
+    {0x0deb,"GeForce GT 555M"},
+    {0x0dec,"GeForce GT 525M"},
+    {0x0ded,"GeForce GT 520M"},
+    {0x0dee,"GeForce GT 415M"},
+    {0x0def,"NVS 5400M"},
+    {0x0df0,"GeForce GT 425M"},
+    {0x0df1,"GeForce GT 420M"},
+    {0x0df2,"GeForce GT 435M"},
+    {0x0df3,"GeForce GT 420M"},
+    {0x0df4,"GeForce GT 540M"},
+    {0x0df5,"GeForce GT 525M"},
+    {0x0df6,"GeForce GT 550M"},
+    {0x0df7,"GeForce GT 520M"},
+    {0x0df8,"Quadro 600"},
+    {0x0df9,"Quadro 500M"},
+    {0x0dfa,"Quadro 1000M"},
+    {0x0dfc,"NVS 5200M"},
+    {0x0e22,"GeForce GTX 460"},
+    {0x0e23,"GeForce GTX 460 SE"},
+    {0x0e24,"GeForce GTX 460 OEM"},
+    {0x0e30,"GeForce GTX 470M"},
+    {0x0e31,"GeForce GTX 485M"},
+    {0x0e3a,"Quadro 3000M"},
+    {0x0e3b,"Quadro 4000M"},
+    {0x0f00,"GeForce GT 630"},
+    {0x0f01,"GeForce GT 620"},
+    {0x0f02,"GeForce GT 730"},
+    {0x0f03,"GeForce GT 610"},
+    {0x0f06,"GeForce GT 730"},
+    {0x0fa0,"GK11x_FPGA"},
+    {0x0fa5,"GK11x"},
+    {0x0fa7,"Tegra on x86 (PEATRANS)"},
+    {0x0fc0,"GeForce GT 640 OEM"},
+    {0x0fc1,"GeForce GT 640"},
+    {0x0fc2,"GeForce GT 630 OEM"},
+    {0x0fc4,"D14P1-15"},
+    {0x0fc5,"GeForce GT 1030"},
+    {0x0fc6,"GeForce GTX 650"},
+    {0x0fc8,"GeForce GT 740"},
+    {0x0fc9,"GeForce GT 730"},
+    {0x0fcb,"EXK107"},
+    {0x0fcc,"GeForce GT 720"},
+    {0x0fcd,"GeForce GT 755M"},
+    {0x0fce,"GeForce GT 640M LE"},
+    {0x0fcf,"GEN3 ESI"},
+    {0x0fd0,"NB1G"},
+    {0x0fd1,"GeForce GT 650M"},
+    {0x0fd2,"GeForce GT 640M"},
+    {0x0fd3,"GeForce GT 640M LE"},
+    {0x0fd4,"GeForce GTX 660M"},
+    {0x0fd5,"GeForce GT 650M Mac Edition"},
+    {0x0fd6,"N13P-GS-W"},
+    {0x0fd7,"GK107-GTX"},
+    {0x0fd8,"GeForce GT 640M Mac Edition"},
+    {0x0fd9,"GeForce GT 645M"},
+    {0x0fda,"GK107-ES-A1"},
+    {0x0fdb,"GK107-ESP-A1"},
+    {0x0fdc,"GK107-INT22-A1"},
+    {0x0fdd,"GK107-INT11-A1"},
+    {0x0fde,"GK107-ES-KA-E1"},
+    {0x0fdf,"GeForce GT 740M"},
+    {0x0fe0,"GeForce GTX 660M Mac Edition"},
+    {0x0fe1,"GeForce GT 730M"},
+    {0x0fe2,"GeForce GT 745M"},
+    {0x0fe3,"GeForce GT 745M"},
+    {0x0fe4,"GeForce GT 750M"},
+    {0x0fe5,"GeForce K340 USM"},
+    {0x0fe6,"GRID K1 NVS USM"},
+    {0x0fe7,"GRID K100 vGPU"},
+    {0x0fe8,"N14P-GS"},
+    {0x0fe9,"GeForce GT 750M Mac Edition"},
+    {0x0fea,"GeForce GT 755M Mac Edition"},
+    {0x0fec,"GeForce 710A"},
+    {0x0fed,"GeForce 820M"},
+    {0x0fee,"GeForce 810M"},
+    {0x0fef,"GRID K340"},
+    {0x0ff0,"NB1Q"},
+    {0x0ff1,"NVS 1000"},
+    {0x0ff2,"GRID K1"},
+    {0x0ff3,"Quadro K420"},
+    {0x0ff5,"GRID K1 Tesla USM"},
+    {0x0ff6,"Quadro K1100M"},
+    {0x0ff7,"GRID K140Q vGPU"},
+    {0x0ff8,"Quadro K500M"},
+    {0x0ff9,"Quadro K2000D"},
+    {0x0ffa,"Quadro K600"},
+    {0x0ffb,"Quadro K2000M"},
+    {0x0ffc,"Quadro K1000M"},
+    {0x0ffd,"NVS 510"},
+    {0x0ffe,"Quadro K2000"},
+    {0x0fff,"Quadro 410"},
+    {0x1001,"GeForce GTX TITAN Z"},
+    {0x1003,"GeForce GTX Titan LE"},
+    {0x1004,"GeForce GTX 780"},
+    {0x1005,"GeForce GTX TITAN"},
+    {0x1007,"GeForce GTX 780 Rev. 2"},
+    {0x1008,"GeForce GTX 780 Ti 6GB"},
+    {0x100a,"GeForce GTX 780 Ti"},
+    {0x100c,"GeForce GTX TITAN Black"},
+    {0x101e,"Tesla K20X"},
+    {0x101f,"Tesla K20"},
+    {0x1020,"Tesla K20X"},
+    {0x1021,"Tesla K20Xm"},
+    {0x1022,"Tesla K20c"},
+    {0x1023,"Tesla K40m"},
+    {0x1024,"Tesla K40c"},
+    {0x1026,"Tesla K20s"},
+    {0x1027,"Tesla K40st"},
+    {0x1028,"Tesla K20m"},
+    {0x1029,"Tesla K40s"},
+    {0x102a,"Tesla K40t"},
+    {0x102d,"Tesla K80"},
+    {0x102e,"Tesla K40d"},
+    {0x102f,"Tesla Stella Solo"},
+    {0x103a,"Quadro K6000"},
+    {0x103c,"Quadro K5200"},
+    {0x103f,"Tesla Stella SXM"},
+    {0x1040,"GeForce GT 520"},
+    {0x1042,"GeForce 510"},
+    {0x1045,"GF119"},
+    {0x1048,"GeForce 605"},
+    {0x1049,"GeForce GT 620 OEM"},
+    {0x104a,"GeForce GT 610"},
+    {0x104b,"GeForce GT 625 OEM"},
+    {0x104c,"GeForce GT 705"},
+    {0x104d,"GeForce GT 710"},
+    {0x1050,"GeForce GT 520M"},
+    {0x1051,"GeForce GT 520MX"},
+    {0x1052,"GeForce GT 520M"},
+    {0x1054,"GeForce 410M"},
+    {0x1055,"GeForce 410M"},
+    {0x1056,"NVS 4200M"},
+    {0x1057,"Quadro NVS 4200M"},
+    {0x1058,"GeForce 610M"},
+    {0x1059,"GeForce 610M"},
+    {0x105a,"GeForce 610M"},
+    {0x105b,"GeForce 705M"},
+    {0x107c,"NVS 315"},
+    {0x107d,"NVS 310"},
+    {0x1080,"GeForce GTX 580"},
+    {0x1081,"GeForce GTX 570"},
+    {0x1082,"GeForce GTX 560 Ti OEM"},
+    {0x1084,"GeForce GTX 560 OEM"},
+    {0x1086,"GeForce GTX 570 Rev. 2"},
+    {0x1087,"GeForce GTX 560 Ti 448 Cores"},
+    {0x1088,"GeForce GTX 590"},
+    {0x1089,"GeForce GTX 580 Rev. 2"},
+    {0x108b,"GeForce GTX 580"},
+    {0x108e,"Tesla C2090"},
+    {0x1091,"Tesla M2090"},
+    {0x1094,"Tesla M2075"},
+    {0x1096,"Tesla C2050 / C2075"},
+    {0x109a,"Quadro 5010M"},
+    {0x109b,"Quadro 7000"},
+    {0x10c0,"GeForce 9300 GS Rev. 2"},
+    {0x10c3,"GeForce 8400 GS Rev. 3"},
+    {0x10c5,"GeForce 405"},
+    {0x10d8,"NVS 300"},
+    {0x1140,"GeForce 610M/710M/810M/820M / GT 620M/625M/630M/720M"},
+    {0x1180,"GeForce GTX 680"},
+    {0x1182,"GeForce GTX 760 Ti"},
+    {0x1183,"GeForce GTX 660 Ti"},
+    {0x1184,"GeForce GTX 770"},
+    {0x1185,"GeForce GTX 660 OEM"},
+    {0x1186,"GeForce GTX 660 Ti"},
+    {0x1187,"GeForce GTX 760"},
+    {0x1188,"GeForce GTX 690"},
+    {0x1189,"GeForce GTX 670"},
+    {0x118a,"GRID K520"},
+    {0x118b,"GRID K2 GeForce USM"},
+    {0x118c,"GRID K2 NVS USM"},
+    {0x118d,"GRID K200 vGPU"},
+    {0x118e,"GeForce GTX 760 OEM"},
+    {0x118f,"Tesla K10"},
+    {0x1191,"GeForce GTX 760 Rev. 2"},
+    {0x1193,"GeForce GTX 760 Ti OEM"},
+    {0x1194,"Tesla K8"},
+    {0x1195,"GeForce GTX 660 Rev. 2"},
+    {0x1198,"GeForce GTX 880M"},
+    {0x1199,"GeForce GTX 870M"},
+    {0x119a,"GeForce GTX 860M"},
+    {0x119d,"GeForce GTX 775M Mac Edition"},
+    {0x119e,"GeForce GTX 780M Mac Edition"},
+    {0x119f,"GeForce GTX 780M"},
+    {0x11a0,"GeForce GTX 680M"},
+    {0x11a1,"GeForce GTX 670MX"},
+    {0x11a2,"GeForce GTX 675MX Mac Edition"},
+    {0x11a3,"GeForce GTX 680MX"},
+    {0x11a4,"GK104-ESA"},
+    {0x11a5,"GK104-ESA"},
+    {0x11a7,"GeForce GTX 675MX"},
+    {0x11a8,"Quadro K5100M"},
+    {0x11a9,"GeForce GTX 870M"},
+    {0x11aa,"GK104-INT"},
+    {0x11ac,"GK104-CS"},
+    {0x11af,"GRID IceCube"},
+    {0x11b0,"GRID K240Q / K260Q vGPU"},
+    {0x11b1,"GRID K2 Tesla USM"},
+    {0x11b4,"Quadro K4200"},
+    {0x11b6,"Quadro K3100M"},
+    {0x11b7,"Quadro K4100M"},
+    {0x11b8,"Quadro K5100M"},
+    {0x11b9,"GK104GLM"},
+    {0x11ba,"Quadro K5000"},
+    {0x11bb,"Quadro 4100"},
+    {0x11bc,"Quadro K5000M"},
+    {0x11bd,"Quadro K4000M"},
+    {0x11be,"Quadro K3000M"},
+    {0x11bf,"GRID K2"},
+    {0x11c0,"GeForce GTX 660"},
+    {0x11c1,"D14P2-30"},
+    {0x11c2,"GeForce GTX 650 Ti Boost"},
+    {0x11c3,"GeForce GTX 650 Ti OEM"},
+    {0x11c4,"GeForce GTX 645 OEM"},
+    {0x11c5,"GeForce GT 740"},
+    {0x11c6,"GeForce GTX 650 Ti"},
+    {0x11c7,"GeForce GTX 750 Ti"},
+    {0x11c8,"GeForce GTX 650 OEM"},
+    {0x11cb,"GeForce GT 740"},
+    {0x11d0,"GK106-INT353"},
+    {0x11d1,"GK106-INT343"},
+    {0x11d2,"GK106-INT232"},
+    {0x11d3,"GK106-ES"},
+    {0x11e0,"GeForce GTX 770M"},
+    {0x11e1,"GeForce GTX 765M"},
+    {0x11e2,"GeForce GTX 765M"},
+    {0x11e3,"GeForce GTX 760M"},
+    {0x11e7,"GK106M"},
+    {0x11fa,"Quadro K4000"},
+    {0x11fc,"Quadro K2100M"},
+    {0x11ff,"NB1Q"},
+    {0x1200,"GeForce GTX 560 Ti"},
+    {0x1201,"GeForce GTX 560"},
+    {0x1202,"GeForce GTX 560 Ti OEM"},
+    {0x1203,"GeForce GTX 460 SE v2"},
+    {0x1205,"GeForce GTX 460 v2"},
+    {0x1206,"GeForce GTX 555"},
+    {0x1207,"GeForce GT 645 OEM"},
+    {0x1208,"GeForce GTX 560 SE"},
+    {0x1210,"GeForce GTX 570M"},
+    {0x1211,"GeForce GTX 580M"},
+    {0x1212,"GeForce GTX 675M"},
+    {0x1213,"GeForce GTX 670M"},
+    {0x1241,"GeForce GT 545 OEM"},
+    {0x1243,"GeForce GT 545"},
+    {0x1244,"GeForce GTX 550 Ti"},
+    {0x1245,"GeForce GTS 450 Rev. 2"},
+    {0x1246,"GeForce GT 550M"},
+    {0x1247,"GeForce GT 555M/635M"},
+    {0x1248,"GeForce GT 555M/635M"},
+    {0x1249,"GeForce GTS 450 Rev. 3"},
+    {0x124b,"GeForce GT 640 OEM"},
+    {0x124d,"GeForce GT 555M/635M"},
+    {0x1251,"GeForce GT 560M"},
+    {0x1280,"GeForce GT 635"},
+    {0x1281,"GeForce GT 710"},
+    {0x1282,"GeForce GT 640 Rev. 2"},
+    {0x1283,"D15M2-10"},
+    {0x1284,"GeForce GT 630 Rev. 2"},
+    {0x1285,"GK208-100"},
+    {0x1286,"GeForce GT 720"},
+    {0x1287,"GeForce GT 730"},
+    {0x1288,"GeForce GT 720"},
+    {0x1289,"GeForce GT 710"},
+    {0x128a,"GK208B"},
+    {0x128b,"GeForce GT 710"},
+    {0x128c,"GK208B"},
+    {0x1290,"GeForce GT 730M"},
+    {0x1291,"GeForce GT 735M"},
+    {0x1292,"GeForce GT 740M"},
+    {0x1293,"GeForce GT 730M"},
+    {0x1294,"GeForce GT 740M"},
+    {0x1295,"GeForce 710M"},
+    {0x1296,"GeForce 825M"},
+    {0x1298,"GeForce GT 720M"},
+    {0x1299,"GeForce 920M"},
+    {0x129a,"GeForce 910M"},
+    {0x12a0,"GK208"},
+    {0x12ad,"GK208-ES"},
+    {0x12ae,"GK208-CS1-C"},
+    {0x12af,"GK208-INT"},
+    {0x12b0,"GK208-CS-Q"},
+    {0x12b1,"GK208 INT"},
+    {0x12b9,"Quadro K610M"},
+    {0x12ba,"Quadro K510M"},
+    {0x130b,"Q12U-1"},
+    {0x1340,"GeForce 830M"},
+    {0x1341,"GeForce 840M"},
+    {0x1344,"GeForce 845M"},
+    {0x1346,"GeForce 930M"},
+    {0x1347,"GeForce 940M"},
+    {0x1348,"GeForce 945M / 945A"},
+    {0x1349,"GeForce 930M"},
+    {0x134b,"GeForce 940MX"},
+    {0x134d,"GeForce 940MX"},
+    {0x134e,"GeForce 930MX"},
+    {0x134f,"GeForce 920MX"},
+    {0x137a,"Quadro K620M / Quadro M500M"},
+    {0x137b,"Quadro M520 Mobile"},
+    {0x137d,"GeForce 940A"},
+    {0x1380,"GeForce GTX 750 Ti"},
+    {0x1381,"GeForce GTX 750"},
+    {0x1382,"GeForce GTX 745"},
+    {0x1389,"GRID M30"},
+    {0x1390,"GeForce 845M"},
+    {0x1391,"GeForce GTX 850M"},
+    {0x1392,"GeForce GTX 860M"},
+    {0x1393,"GeForce 840M"},
+    {0x1398,"GeForce 845M"},
+    {0x1399,"GeForce 945M"},
+    {0x139a,"GeForce GTX 950M"},
+    {0x139b,"GeForce GTX 960M"},
+    {0x139c,"GeForce 940M"},
+    {0x139d,"GeForce GTX 750 Ti"},
+    {0x13ad,"GM107 INT52"},
+    {0x13ae,"GM107 CS1"},
+    {0x13b0,"Quadro M2000M"},
+    {0x13b1,"Quadro M1000M"},
+    {0x13b2,"Quadro M600M"},
+    {0x13b3,"Quadro K2200M"},
+    {0x13b4,"Quadro M620 Mobile"},
+    {0x13b6,"Quadro M1200 Mobile"},
+    {0x13b9,"NVS 810"},
+    {0x13ba,"Quadro K2200"},
+    {0x13bb,"Quadro K620"},
+    {0x13bc,"Quadro K1200"},
+    {0x13bd,"Tesla M10"},
+    {0x13be,"GM107 CS1"},
+    {0x13bf,"GM107 INT52"},
+    {0x13c0,"GeForce GTX 980"},
+    {0x13c1,"GM204"},
+    {0x13c2,"GeForce GTX 970"},
+    {0x13c3,"GM204"},
+    {0x13c4,"D17U-20"},
+    {0x13d7,"GeForce GTX 980M"},
+    {0x13d8,"GeForce GTX 960 OEM / 970M"},
+    {0x13d9,"GeForce GTX 965M"},
+    {0x13da,"GeForce GTX 980 Mobile"},
+    {0x13e4,"Graphics Device ES-A"},
+    {0x13e7,"GeForce GTX 980 Engineering Sample"},
+    {0x13f0,"Quadro M5000"},
+    {0x13f1,"Quadro M4000"},
+    {0x13f2,"Tesla M60"},
+    {0x13f3,"Tesla M6"},
+    {0x13f8,"Quadro M5000M / M5000 SE"},
+    {0x13f9,"Quadro M4000M"},
+    {0x13fa,"Quadro M3000M"},
+    {0x13fb,"Quadro M5500"},
+    {0x1401,"GeForce GTX 960"},
+    {0x1402,"GeForce GTX 950"},
+    {0x1404,"GeForce GTX 960 FAKE"},
+    {0x1406,"GeForce GTX 960 OEM"},
+    {0x1407,"GeForce GTX 750 v2"},
+    {0x1427,"GeForce GTX 965M"},
+    {0x1430,"Quadro M2000"},
+    {0x1431,"Tesla M4"},
+    {0x1436,"Quadro M2200 Mobile"},
+    {0x15c2,"CMP 100-100"},
+    {0x15f0,"Quadro GP100"},
+    {0x15f1,"GP100GL"},
+    {0x15f7,"Tesla P100 PCIe 12GB"},
+    {0x15f8,"Tesla P100 PCIe 16GB"},
+    {0x15f9,"Tesla P100 SXM2 16GB"},
+    {0x15fa,"DGX Station / PH402 SKU 200"},
+    {0x15fb,"GP100 SKU 200"},
+    {0x15fc,"Tesla P100-DGXS-16GB"},
+    {0x15ff,"GP100 SKU 15ff"},
+    {0x1613,"GRID M60 Service Provider"},
+    {0x1617,"GeForce GTX 980M"},
+    {0x1618,"GeForce GTX 970M"},
+    {0x1619,"GeForce GTX 965M"},
+    {0x161a,"GeForce GTX 980 Mobile"},
+    {0x1667,"GeForce GTX 965M"},
+    {0x1676,"Quadro M2200 Mobile"},
+    {0x1725,"GP100"},
+    {0x172e,"GP100"},
+    {0x172f,"GP100"},
+    {0x174d,"GeForce MX130"},
+    {0x174e,"GeForce MX110"},
+    {0x1789,"GRID M3-3020"},
+    {0x179c,"GeForce 940MX"},
+    {0x17c2,"GeForce GTX TITAN X"},
+    {0x17c8,"GeForce GTX 980 Ti"},
+    {0x17f0,"Quadro M6000"},
+    {0x17f1,"Quadro M6000 24GB"},
+    {0x17fd,"Tesla M40"},
+    {0x1b00,"TITAN X Pascal"},
+    {0x1b01,"GeForce GTX 1080 Ti 10GB"},
+    {0x1b02,"TITAN Xp"},
+    {0x1b04,"GP102"},
+    {0x1b06,"GeForce GTX 1080 Ti"},
+    {0x1b07,"P102-100"},
+    {0x1b30,"Quadro P6000"},
+    {0x1b38,"Tesla P40"},
+    {0x1b39,"Tesla P10"},
+    {0x1b70,"GP102GL"},
+    {0x1b78,"GP102GL"},
+    {0x1b80,"GeForce GTX 1080"},
+    {0x1b81,"GeForce GTX 1070"},
+    {0x1b82,"GeForce GTX 1070 Ti"},
+    {0x1b83,"GeForce GTX 1060 6GB"},
+    {0x1b84,"GeForce GTX 1060 3GB"},
+    {0x1b87,"P104-100"},
+    {0x1ba0,"GeForce GTX 1080 Mobile"},
+    {0x1ba1,"GeForce GTX 1070 Mobile"},
+    {0x1ba2,"GeForce GTX 1070 Mobile"},
+    {0x1ba9,"GP104M"},
+    {0x1baa,"GP104M"},
+    {0x1bad,"GeForce GTX 1070 Engineering Sample"},
+    {0x1bb0,"Quadro P5000"},
+    {0x1bb1,"Quadro P4000"},
+    {0x1bb3,"Tesla P4"},
+    {0x1bb4,"Tesla P6"},
+    {0x1bb5,"Quadro P5200 Mobile"},
+    {0x1bb6,"Quadro P5000 Mobile"},
+    {0x1bb7,"Quadro P4000 Mobile"},
+    {0x1bb8,"Quadro P3000 Mobile"},
+    {0x1bb9,"Quadro P4200 Mobile"},
+    {0x1bbb,"Quadro P3200 Mobile"},
+    {0x1bc7,"P104-101"},
+    {0x1be0,"GeForce GTX 1080 Mobile"},
+    {0x1be1,"GeForce GTX 1070 Mobile"},
+    {0x1c00,"GP106"},
+    {0x1c01,"GP106"},
+    {0x1c02,"GeForce GTX 1060 3GB"},
+    {0x1c03,"GeForce GTX 1060 6GB"},
+    {0x1c04,"GeForce GTX 1060 5GB"},
+    {0x1c06,"GeForce GTX 1060 6GB Rev. 2"},
+    {0x1c07,"P106-100"},
+    {0x1c09,"P106-090"},
+    {0x1c20,"GeForce GTX 1060 Mobile"},
+    {0x1c21,"GeForce GTX 1050 Ti Mobile"},
+    {0x1c22,"GeForce GTX 1050 Mobile"},
+    {0x1c23,"GeForce GTX 1060 Mobile Rev. 2"},
+    {0x1c2d,"GP106M"},
+    {0x1c30,"Quadro P2000"},
+    {0x1c31,"Quadro P2200"},
+    {0x1c35,"Quadro P2000 Mobile / DRIVE PX 2 AutoChauffeur"},
+    {0x1c36,"P106M"},
+    {0x1c60,"GeForce GTX 1060 Mobile 6GB"},
+    {0x1c61,"GeForce GTX 1050 Ti Mobile"},
+    {0x1c62,"GeForce GTX 1050 Mobile"},
+    {0x1c70,"GP106GL"},
+    {0x1c81,"GeForce GTX 1050"},
+    {0x1c82,"GeForce GTX 1050 Ti"},
+    {0x1c83,"GeForce GTX 1050 3GB"},
+    {0x1c8c,"GeForce GTX 1050 Ti Mobile"},
+    {0x1c8d,"GeForce GTX 1050 Mobile"},
+    {0x1c8e,"GP107M"},
+    {0x1c8f,"GeForce GTX 1050 Ti Max-Q"},
+    {0x1c90,"GeForce MX150"},
+    {0x1c91,"GeForce GTX 1050 3 GB Max-Q"},
+    {0x1c92,"GeForce GTX 1050 Mobile"},
+    {0x1c94,"GeForce MX350"},
+    {0x1c96,"GeForce MX350"},
+    {0x1ca7,"GP107GL"},
+    {0x1ca8,"GP107GL"},
+    {0x1caa,"GP107GL"},
+    {0x1cb1,"Quadro P1000"},
+    {0x1cb2,"Quadro P600"},
+    {0x1cb3,"Quadro P400"},
+    {0x1cb6,"Quadro P620"},
+    {0x1cba,"Quadro P2000 Mobile"},
+    {0x1cbb,"Quadro P1000 Mobile"},
+    {0x1cbc,"Quadro P600 Mobile"},
+    {0x1cbd,"Quadro P620"},
+    {0x1ccc,"GeForce GTX 1050 Ti Mobile"},
+    {0x1ccd,"GeForce GTX 1050 Mobile"},
+    {0x1cfa,"Quadro P2000"},
+    {0x1cfb,"Quadro P1000"},
+    {0x1d01,"GeForce GT 1030"},
+    {0x1d02,"GeForce GT 1010"},
+    {0x1d10,"GeForce MX150"},
+    {0x1d11,"GeForce MX230"},
+    {0x1d12,"GeForce MX150"},
+    {0x1d13,"GeForce MX250"},
+    {0x1d16,"GeForce MX330"},
+    {0x1d33,"Quadro P500 Mobile"},
+    {0x1d34,"Quadro P520"},
+    {0x1d52,"GeForce MX250"},
+    {0x1d56,"GeForce MX330"},
+    {0x1d81,"TITAN V"},
+    {0x1d83,"CMP 100-200"},
+    {0x1d84,"CMP 100-210"},
+    {0x1db0,"Tesla GV100 SXM2-16GB SKU 890"},
+    {0x1db1,"Tesla V100 SXM2 16GB"},
+    {0x1db2,"Tesla V100 DGXS 16GB"},
+    {0x1db3,"Tesla V100 FHHL 16GB"},
+    {0x1db4,"Tesla V100 PCIe 16GB"},
+    {0x1db5,"Tesla V100 SXM2 32GB"},
+    {0x1db6,"Tesla V100 PCIe 32GB"},
+    {0x1db7,"Tesla V100 DGXS 32GB"},
+    {0x1db8,"Tesla V100 SXM3 32GB"},
+    {0x1dba,"Quadro GV100"},
+    {0x1dbd,"Tesla GV100 DGX1-V"},
+    {0x1dbe,"GV100 Engineering Sample"},
+    {0x1dc1,"CMP 100-200"},
+    {0x1df0,"Tesla PG500-216"},
+    {0x1df2,"Tesla PG503-216"},
+    {0x1df4,"CMP 100-210"},
+    {0x1df5,"Tesla V100 SXM2 16GB"},
+    {0x1df6,"Tesla V100S PCIe 32GB"},
+    {0x1e02,"TITAN RTX"},
+    {0x1e03,"GeForce RTX 2080 Ti 12GB"},
+    {0x1e04,"GeForce RTX 2080 Ti"},
+    {0x1e07,"GeForce RTX 2080 Ti Rev. A"},
+    {0x1e09,"CMP 50HX"},
+    {0x1e2d,"GeForce RTX 2080 Ti Engineering Sample"},
+    {0x1e2e,"GeForce RTX 2080 Ti 12GB Engineering Sample"},
+    {0x1e30,"Quadro RTX 6000/8000"},
+    {0x1e35,"Tesla T10"},
+    {0x1e36,"Quadro RTX 6000"},
+    {0x1e37,"Tesla T10 16GB / GRID RTX T10-2/T10-4/T10-8"},
+    {0x1e38,"Tesla T40 24GB"},
+    {0x1e3c,"TU102GL"},
+    {0x1e3d,"TU102GL"},
+    {0x1e3e,"TU102GL"},
+    {0x1e78,"Quadro RTX 6000/8000"},
+    {0x1e81,"GeForce RTX 2080 SUPER"},
+    {0x1e82,"GeForce RTX 2080"},
+    {0x1e84,"GeForce RTX 2070 SUPER"},
+    {0x1e87,"GeForce RTX 2080 Rev. A"},
+    {0x1e89,"GeForce RTX 2060"},
+    {0x1e90,"GeForce RTX 2080 Mobile"},
+    {0x1e91,"GeForce RTX 2070 SUPER Mobile / Max-Q"},
+    {0x1e93,"GeForce RTX 2080 SUPER Mobile / Max-Q"},
+    {0x1eab,"TU104M"},
+    {0x1eae,"GeForce GTX 2080 Engineering Sample"},
+    {0x1eb0,"Quadro RTX 5000"},
+    {0x1eb1,"Quadro RTX 4000"},
+    {0x1eb4,"T4G"},
+    {0x1eb5,"Quadro RTX 5000 Mobile / Max-Q"},
+    {0x1eb6,"Quadro RTX 4000 Mobile / Max-Q"},
+    {0x1eb8,"Tesla T4"},
+    {0x1eb9,"TU104GL"},
+    {0x1eba,"PG189 SKU600"},
+    {0x1ebe,"TU104GL"},
+    {0x1ec2,"GeForce RTX 2070 SUPER"},
+    {0x1ec7,"GeForce RTX 2070 SUPER"},
+    {0x1ed0,"GeForce RTX 2080 Mobile"},
+    {0x1ed1,"GeForce RTX 2070 SUPER Mobile / Max-Q"},
+    {0x1ed3,"GeForce RTX 2080 SUPER Mobile / Max-Q"},
+    {0x1ef5,"Quadro RTX 5000 Mobile Refresh"},
+    {0x1f02,"GeForce RTX 2070"},
+    {0x1f03,"GeForce RTX 2060 12GB"},
+    {0x1f04,"TU106"},
+    {0x1f06,"GeForce RTX 2060 SUPER"},
+    {0x1f07,"GeForce RTX 2070 Rev. A"},
+    {0x1f08,"GeForce RTX 2060 Rev. A"},
+    {0x1f09,"GeForce GTX 1660 SUPER"},
+    {0x1f0a,"GeForce GTX 1650"},
+    {0x1f0b,"CMP 40HX"},
+    {0x1f10,"GeForce RTX 2070 Mobile"},
+    {0x1f11,"GeForce RTX 2060 Mobile"},
+    {0x1f12,"GeForce RTX 2060 Max-Q"},
+    {0x1f14,"GeForce RTX 2070 Mobile / Max-Q Refresh"},
+    {0x1f15,"GeForce RTX 2060 Mobile"},
+    {0x1f2e,"TU106M"},
+    {0x1f36,"Quadro RTX 3000 Mobile / Max-Q"},
+    {0x1f42,"GeForce RTX 2060 SUPER"},
+    {0x1f47,"GeForce RTX 2060 SUPER"},
+    {0x1f50,"GeForce RTX 2070 Mobile / Max-Q"},
+    {0x1f51,"GeForce RTX 2060 Mobile"},
+    {0x1f54,"GeForce RTX 2070 Mobile"},
+    {0x1f55,"GeForce RTX 2060 Mobile"},
+    {0x1f76,"Quadro RTX 3000 Mobile Refresh"},
+    {0x1f81,"TU117"},
+    {0x1f82,"GeForce GTX 1650"},
+    {0x1f83,"GeForce GTX 1630"},
+    {0x1f91,"GeForce GTX 1650 Mobile / Max-Q"},
+    {0x1f92,"GeForce GTX 1650 Mobile"},
+    {0x1f94,"GeForce GTX 1650 Mobile"},
+    {0x1f95,"GeForce GTX 1650 Ti Mobile"},
+    {0x1f96,"GeForce GTX 1650 Mobile / Max-Q"},
+    {0x1f97,"GeForce MX450"},
+    {0x1f98,"GeForce MX450"},
+    {0x1f99,"GeForce GTX 1650 Mobile / Max-Q"},
+    {0x1f9c,"GeForce MX450"},
+    {0x1f9d,"GeForce GTX 1650 Mobile / Max-Q"},
+    {0x1f9f,"GeForce MX550"},
+    {0x1fa0,"GeForce MX550"},
+    {0x1fa1,"TU117M"},
+    {0x1fae,"TU117GL"},
+    {0x1fb0,"Quadro T1000 Mobile"},
+    {0x1fb1,"T600"},
+    {0x1fb2,"Quadro T400 Mobile"},
+    {0x1fb6,"T600 Laptop GPU"},
+    {0x1fb7,"T550 Laptop GPU"},
+    {0x1fb8,"Quadro T2000 Mobile / Max-Q"},
+    {0x1fb9,"Quadro T1000 Mobile"},
+    {0x1fba,"T600 Mobile"},
+    {0x1fbb,"Quadro T500 Mobile"},
+    {0x1fbc,"T1200 Laptop GPU"},
+    {0x1fbf,"TU117GL"},
+    {0x1fd9,"GeForce GTX 1650 Mobile Refresh"},
+    {0x1fdd,"GeForce GTX 1650 Mobile Refresh"},
+    {0x1ff0,"T1000 8GB"},
+    {0x1ff2,"T400 4GB / T400E"},
+    {0x1ff9,"Quadro T1000 Mobile"},
+    {0x2080,"GA100"},
+    {0x2081,"GA100"},
+    {0x2082,"CMP 170HX"},
+    {0x20b0,"A100 SXM4 40GB"},
+    {0x20b1,"A100 PCIe 40GB"},
+    {0x20b2,"A100 SXM4 80GB"},
+    {0x20b3,"A100-SXM-64GB"},
+    {0x20b4,"GA100"},
+    {0x20b5,"A100 PCIe 80GB"},
+    {0x20b6,"PG506-232"},
+    {0x20b7,"A30 PCIe"},
+    {0x20b8,"A100X"},
+    {0x20b9,"A30X"},
+    {0x20bb,"DRIVE A100 PROD"},
+    {0x20bd,"A800 SXM4 40GB"},
+    {0x20be,"GRID A100A"},
+    {0x20bf,"GRID A100B"},
+    {0x20c0,"Initial DevID"},
+    {0x20c2,"CMP 170HX"},
+    {0x20f0,"A100-PG506-207"},
+    {0x20f1,"A100 PCIe 40GB"},
+    {0x20f2,"A100-PG506-217"},
+    {0x20f3,"A800-SXM4-80GB"},
+    {0x20f5,"A800 80GB PCIe"},
+    {0x20f6,"A800 40GB PCIe"},
+    {0x20fd,"AX800 Converged Accelerator"},
+    {0x20fe,"INT SKU"},
+    {0x20ff,"GA100"},
+    {0x2182,"GeForce GTX 1660 Ti"},
+    {0x2183,"TU116"},
+    {0x2184,"GeForce GTX 1660"},
+    {0x2186,"PG160 SKU18"},
+    {0x2187,"GeForce GTX 1650 SUPER"},
+    {0x2188,"GeForce GTX 1650"},
+    {0x2189,"CMP 30HX"},
+    {0x2191,"GeForce GTX 1660 Ti Mobile"},
+    {0x2192,"GeForce GTX 1650 Ti Mobile"},
+    {0x21ae,"TU116GL"},
+    {0x21bf,"TU116GL"},
+    {0x21c2,"TU116"},
+    {0x21c3,"TU116"},
+    {0x21c4,"GeForce GTX 1660 SUPER"},
+    {0x21d1,"GeForce GTX 1660 Ti Mobile"},
+    {0x2200,"GA102"},
+    {0x2203,"GeForce RTX 3090 Ti"},
+    {0x2204,"GeForce RTX 3090"},
+    {0x2205,"GeForce RTX 3080 Ti 20GB"},
+    {0x2206,"GeForce RTX 3080"},
+    {0x2207,"GeForce RTX 3070 Ti"},
+    {0x2208,"GeForce RTX 3080 Ti"},
+    {0x220a,"GeForce RTX 3080 12GB"},
+    {0x220d,"CMP 90HX"},
+    {0x2216,"GeForce RTX 3080 Lite Hash Rate"},
+    {0x222b,"GeForce RTX 3090 Engineering Sample"},
+    {0x222f,"GeForce RTX 3080 11GB / 12GB Engineering Sample"},
+    {0x2230,"RTX A6000"},
+    {0x2231,"RTX A5000"},
+    {0x2232,"RTX A4500"},
+    {0x2233,"RTX A5500"},
+    {0x2235,"A40"},
+    {0x2236,"A10"},
+    {0x2237,"A10G"},
+    {0x2238,"A10M"},
+    {0x223f,"GA102GL"},
+    {0x22ce,"GB10 GEN5 X4 PCIe host"},
+    {0x22d0,"GB10 GEN4 X1 PCIe host"},
+    {0x2302,"GH100"},
+    {0x230c,"H20 NVL16"},
+    {0x230e,"H20 NVL16"},
+    {0x2313,"H100 CNX"},
+    {0x2321,"H100L 94GB"},
+    {0x2322,"H800 PCIe"},
+    {0x2324,"H800"},
+    {0x2328,"H20B"},
+    {0x2329,"H20"},
+    {0x232c,"H20 HBM3e"},
+    {0x2330,"H100 SXM5 80GB"},
+    {0x2331,"H100 PCIe"},
+    {0x2335,"H200 SXM 141GB"},
+    {0x2336,"H100"},
+    {0x2337,"H100 SXM5 64GB"},
+    {0x2338,"H100 SXM5 96GB"},
+    {0x2339,"H100 SXM5 94GB"},
+    {0x233a,"H800L 94GB"},
+    {0x233b,"H200 NVL"},
+    {0x233d,"H100 96GB"},
+    {0x2342,"GH200 120GB / 480GB"},
+    {0x2343,"GH100"},
+    {0x2345,"GH100-88K-A1"},
+    {0x2348,"GH200 144G HBM3e"},
+    {0x237e,"H100 GH3"},
+    {0x237f,"Skinny Joe"},
+    {0x23b0,"GH100"},
+    {0x23f0,"GH100"},
+    {0x2414,"GeForce RTX 3060 Ti"},
+    {0x2420,"GeForce RTX 3080 Ti Mobile"},
+    {0x2438,"RTX A5500 Laptop GPU"},
+    {0x2460,"GeForce RTX 3080 Ti Laptop GPU"},
+    {0x2480,"Reserved Dev ID A"},
+    {0x2482,"GeForce RTX 3070 Ti"},
+    {0x2483,"GA104"},
+    {0x2484,"GeForce RTX 3070"},
+    {0x2486,"GeForce RTX 3060 Ti"},
+    {0x2487,"GeForce RTX 3060"},
+    {0x2488,"GeForce RTX 3070 Lite Hash Rate"},
+    {0x2489,"GeForce RTX 3060 Ti Lite Hash Rate"},
+    {0x248a,"CMP 70HX"},
+    {0x248c,"GeForce RTX 3070 Ti"},
+    {0x248d,"GeForce RTX 3070"},
+    {0x248e,"GeForce RTX 3060 Ti"},
+    {0x249c,"GeForce RTX 3080 Mobile / Max-Q 8GB/16GB"},
+    {0x249d,"GeForce RTX 3070 Mobile / Max-Q"},
+    {0x249f,"GA104M"},
+    {0x24a0,"Geforce RTX 3070 Ti Laptop GPU"},
+    {0x24a4,"GA104M"},
+    {0x24ac,"GeForce RTX 30x0 Engineering Sample"},
+    {0x24ad,"GeForce RTX 3060 Engineering Sample"},
+    {0x24af,"GeForce RTX 3070 Engineering Sample"},
+    {0x24b0,"RTX A4000"},
+    {0x24b1,"RTX A4000H"},
+    {0x24b6,"RTX A5000 Mobile"},
+    {0x24b7,"RTX A4000 Mobile"},
+    {0x24b8,"RTX A3000 Mobile"},
+    {0x24b9,"RTX A3000 12GB Laptop GPU"},
+    {0x24ba,"RTX A4500 Laptop GPU"},
+    {0x24bb,"RTX A3000 Laptop GPU"},
+    {0x24bf,"GeForce RTX 3070 Engineering Sample"},
+    {0x24c0,"Initial Dev ID B"},
+    {0x24c7,"GeForce RTX 3060 8GB"},
+    {0x24c8,"GeForce RTX 3070 GDDR6X"},
+    {0x24c9,"GeForce RTX 3060 Ti GDDR6X"},
+    {0x24dc,"GeForce RTX 3080 Mobile / Max-Q 8GB/16GB"},
+    {0x24dd,"GeForce RTX 3070 Mobile / Max-Q"},
+    {0x24df,"GA104M"},
+    {0x24e0,"Geforce RTX 3070 Ti Laptop GPU"},
+    {0x24fa,"RTX A4500 Embedded GPU"},
+    {0x2501,"GeForce RTX 3060"},
+    {0x2503,"GeForce RTX 3060"},
+    {0x2504,"GeForce RTX 3060 Lite Hash Rate"},
+    {0x2505,"GA106"},
+    {0x2507,"Geforce RTX 3050"},
+    {0x2508,"GeForce RTX 3050 OEM"},
+    {0x2509,"GeForce RTX 3060 12GB Rev. 2"},
+    {0x2520,"GeForce RTX 3060 Mobile / Max-Q"},
+    {0x2521,"GeForce RTX 3060 Laptop GPU"},
+    {0x2523,"GeForce RTX 3050 Ti Mobile / Max-Q"},
+    {0x252f,"GeForce RTX 3060 Engineering Sample"},
+    {0x2531,"RTX A2000"},
+    {0x2544,"GeForce RTX 3060"},
+    {0x2560,"GeForce RTX 3060 Mobile / Max-Q"},
+    {0x2561,"GeForce RTX 3060 Laptop GPU"},
+    {0x2563,"GeForce RTX 3050 Ti Mobile / Max-Q"},
+    {0x2571,"RTX A2000 12GB"},
+    {0x2582,"GeForce RTX 3050 8GB"},
+    {0x2583,"GeForce RTX 3050 4GB"},
+    {0x2584,"GeForce RTX 3050 6GB"},
+    {0x25a0,"GeForce RTX 3050 Ti Mobile"},
+    {0x25a2,"GeForce RTX 3050 Mobile"},
+    {0x25a3,"GA107"},
+    {0x25a4,"GA107"},
+    {0x25a5,"GeForce RTX 3050 Mobile"},
+    {0x25a6,"GeForce MX570"},
+    {0x25a7,"GeForce MX570"},
+    {0x25a9,"GeForce RTX 2050"},
+    {0x25aa,"GeForce MX570 A"},
+    {0x25ab,"GeForce RTX 3050 4GB Laptop GPU"},
+    {0x25ac,"GeForce RTX 3050 6GB Laptop GPU"},
+    {0x25ad,"GeForce RTX 2050"},
+    {0x25af,"GeForce RTX 3050 Engineering Sample"},
+    {0x25b0,"RTX A1000"},
+    {0x25b2,"RTX A400"},
+    {0x25b5,"RTX A4 Mobile"},
+    {0x25b6,"A2 / A16"},
+    {0x25b8,"RTX A2000 Mobile"},
+    {0x25b9,"RTX A1000 Laptop GPU"},
+    {0x25ba,"RTX A2000 8GB Laptop GPU"},
+    {0x25bb,"RTX A500 Laptop GPU"},
+    {0x25bc,"RTX A1000 6GB Laptop GPU"},
+    {0x25bd,"RTX A500 Laptop GPU"},
+    {0x25e0,"GeForce RTX 3050 Ti Mobile"},
+    {0x25e2,"GeForce RTX 3050 Mobile"},
+    {0x25e5,"GeForce RTX 3050 Mobile"},
+    {0x25ec,"GeForce RTX 3050 6GB Laptop GPU"},
+    {0x25ed,"GeForce RTX 2050"},
+    {0x25f9,"RTX A1000 Embedded GPU"},
+    {0x25fa,"RTX A2000 Embedded GPU"},
+    {0x25fb,"RTX A500 Embedded GPU"},
+    {0x2681,"RTX TITAN Ada"},
+    {0x2684,"GeForce RTX 4090"},
+    {0x2685,"GeForce RTX 4090 D"},
+    {0x2689,"GeForce RTX 4070 Ti SUPER"},
+    {0x26af,"PG137"},
+    {0x26b1,"RTX 6000 Ada Generation"},
+    {0x26b2,"RTX 5000 Ada Generation"},
+    {0x26b3,"RTX 5880 Ada Generation"},
+    {0x26b5,"L40"},
+    {0x26b7,"L20"},
+    {0x26b8,"L40G"},
+    {0x26b9,"L40S"},
+    {0x26ba,"L20"},
+    {0x26bb,"L30"},
+    {0x26f5,"L40 CNX"},
+    {0x2702,"GeForce RTX 4080 SUPER"},
+    {0x2703,"GeForce RTX 4080 SUPER"},
+    {0x2704,"GeForce RTX 4080"},
+    {0x2705,"GeForce RTX 4070 Ti SUPER"},
+    {0x2709,"GeForce RTX 4070"},
+    {0x2717,"GeForce RTX 4090 Laptop GPU"},
+    {0x2730,"RTX 5000 Ada Generation Laptop GPU"},
+    {0x2757,"GeForce RTX 4090 Laptop GPU"},
+    {0x2770,"RTX 5000 Ada Generation Embedded GPU"},
+    {0x2782,"GeForce RTX 4070 Ti"},
+    {0x2783,"GeForce RTX 4070 SUPER"},
+    {0x2785,"AC AD104 20GB"},
+    {0x2786,"GeForce RTX 4070"},
+    {0x2788,"GeForce RTX 4060 Ti"},
+    {0x27a0,"GeForce RTX 4080 Max-Q / Mobile"},
+    {0x27b0,"RTX 4000 SFF Ada Generation"},
+    {0x27b1,"RTX 4500 Ada Generation"},
+    {0x27b2,"RTX 4000 Ada Generation"},
+    {0x27b7,"L16"},
+    {0x27ba,"RTX 4000 Ada Generation Laptop GPU"},
+    {0x27bb,"RTX 3500 Ada Generation Laptop GPU"},
+    {0x27e0,"GeForce RTX 4080 Max-Q / Mobile"},
+    {0x27fa,"RTX 4000 Ada Generation Embedded GPU"},
+    {0x27fb,"RTX 3500 Ada Generation Embedded GPU"},
+    {0x2803,"GeForce RTX 4060 Ti"},
+    {0x2805,"GeForce RTX 4060 Ti 16GB"},
+    {0x2808,"GeForce RTX 4060"},
+    {0x2820,"GeForce RTX 4070 Max-Q / Mobile"},
+    {0x2822,"GeForce RTX 3050 A Laptop GPU"},
+    {0x2838,"RTX 3000 Ada Generation Laptop GPU"},
+    {0x2860,"GeForce RTX 4070 Max-Q / Mobile"},
+    {0x2878,"RTX 3000 Ada Generation Embedded GPU"},
+    {0x2882,"GeForce RTX 4060"},
+    {0x28a0,"GeForce RTX 4060 Max-Q / Mobile"},
+    {0x28a1,"GeForce RTX 4050 Max-Q / Mobile"},
+    {0x28a3,"GeForce RTX 3050 A Laptop GPU"},
+    {0x28b0,"RTX 2000 / 2000E Ada Generation"},
+    {0x28b8,"RTX 2000 Ada Generation Laptop GPU"},
+    {0x28b9,"RTX 1000 Ada Generation Laptop GPU"},
+    {0x28ba,"RTX 500 Ada Generation Laptop GPU"},
+    {0x28bb,"RTX 500 Ada Generation Laptop GPU"},
+    {0x28e0,"GeForce RTX 4060 Max-Q / Mobile"},
+    {0x28e1,"GeForce RTX 4050 Max-Q / Mobile"},
+    {0x28e3,"GeForce RTX 3050 A Laptop GPU"},
+    {0x28f8,"RTX 2000 Ada Generation Embedded GPU"},
+    {0x2900,"Reserved Dev ID A"},
+    {0x2901,"B200"},
+    {0x2909,"HGX B200 168GB"},
+    {0x2924,"GB100"},
+    {0x2925,"GB100"},
+    {0x293d,"GB100"},
+    {0x2940,"Reserved Dev ID B"},
+    {0x2941,"HGX GB200"},
+    {0x297e,"GB100"},
+    {0x2980,"Reserved Dev ID A"},
+    {0x29bb,"DRIVE P2021"},
+    {0x29c0,"Reserved Dev ID B"},
+    {0x29f1,"GB102"},
+    {0x2b00,"Jetson AGX Thor"},
+    {0x2b85,"GeForce RTX 5090"},
+    {0x2b87,"GeForce RTX 5090 D"},
+    {0x2b8c,"GeForce RTX 5090 D V2"},
+    {0x2bb1,"RTX PRO 6000 Blackwell Workstation Edition"},
+    {0x2bb2,"RTX PRO 6000D Blackwell Workstation Edition"},
+    {0x2bb3,"RTX PRO 5000 Blackwell / RTX PRO 5000 72GB Blackwell"},
+    {0x2bb4,"RTX PRO 6000 Blackwell Max-Q Workstation Edition"},
+    {0x2bb5,"RTX PRO 6000 Blackwell Server Edition"},
+    {0x2bb9,"RTX 6000D"},
+    {0x2bbc,"RTX PRO 6000D Blackwell Max-Q Workstation Edition"},
+    {0x2c02,"GeForce RTX 5080"},
+    {0x2c05,"GeForce RTX 5070 Ti"},
+    {0x2c18,"GeForce RTX 5090 Max-Q / Mobile"},
+    {0x2c19,"GeForce RTX 5080 Max-Q / Mobile"},
+    {0x2c2c,"GB6-256(N22W-ES-A1)"},
+    {0x2c31,"RTX PRO 4500 Blackwell"},
+    {0x2c33,"RTX PRO 4000 Blackwell SFF Edition"},
+    {0x2c34,"RTX PRO 4000 Blackwell"},
+    {0x2c38,"RTX PRO 5000 Blackwell Generation Laptop GPU"},
+    {0x2c39,"RTX PRO 4000 Blackwell Generation Laptop GPU"},
+    {0x2c3a,"RTX PRO 4500 Blackwell Server Edition"},
+    {0x2c58,"GeForce RTX 5090 Max-Q / Mobile"},
+    {0x2c59,"GeForce RTX 5080 Max-Q / Mobile"},
+    {0x2c77,"RTX PRO 5000 Blackwell Embedded GPU"},
+    {0x2c79,"RTX PRO 4000 Blackwell Embedded GPU"},
+    {0x2d04,"GeForce RTX 5060 Ti"},
+    {0x2d05,"GeForce RTX 5060"},
+    {0x2d18,"GeForce RTX 5070 Max-Q / Mobile"},
+    {0x2d19,"GeForce RTX 5060 Max-Q / Mobile"},
+    {0x2d2c,"GB6-128 (N22Y-ES-A1)"},
+    {0x2d30,"RTX PRO 2000 Blackwell"},
+    {0x2d39,"RTX PRO 2000 Blackwell Generation Laptop GPU"},
+    {0x2d58,"GeForce RTX 5070 Max-Q / Mobile"},
+    {0x2d59,"GeForce RTX 5060 Max-Q / Mobile"},
+    {0x2d79,"RTX PRO 2000 Blackwell Embedded GPU"},
+    {0x2d83,"GeForce RTX 5050"},
+    {0x2d98,"GeForce RTX 5050 Max-Q / Mobile"},
+    {0x2db8,"RTX PRO 1000 Blackwell Generation Laptop GPU"},
+    {0x2db9,"RTX PRO 500 Blackwell Generation Laptop GPU"},
+    {0x2dd8,"GeForce RTX 5050 Max-Q / Mobile"},
+    {0x2df9,"RTX PRO 500 Blackwell Embedded GPU"},
+    {0x2e03,"RTX Spark N1X (6144-core Blackwell RTX GPU)"},
+    {0x2e06,"RTX Spark N1X (5120-core Blackwell RTX GPU)"},
+    {0x2e12,"GB10"},
+    {0x2e13,"Desktop Device"},
+    {0x2e2a,"JMJWOA-Generic-GPU"},
+    {0x2f04,"GeForce RTX 5070"},
+    {0x2f06,"GeForce RTX 5060"},
+    {0x2f18,"GeForce RTX 5070 Ti Mobile"},
+    {0x2f38,"RTX PRO 3000 Blackwell Generation Laptop GPU"},
+    {0x2f58,"GeForce RTX 5070 Ti Mobile"},
+    {0x2f95,"Vera Rubin CPU"},
+    {0x2f96,"Vera Rubin CPU"},
+    {0x2f97,"Vera Rubin CPU"},
+    {0x2f98,"Vera Rubin CPU"},
+    {0x3000,"Reserved Dev ID A"},
+    {0x3021,"PCIe Faber"},
+    {0x3040,"Reserved Dev ID B"},
+    {0x30c0,"GR102"},
+    {0x3180,"Reserved Dev ID A"},
+    {0x3182,"B300 SXM6 AC"},
+    {0x31a1,"GB300 MaxQ"},
+    {0x31c0,"Reserved Dev ID B"},
+    {0x31c2,"GB300"},
+    {0x31c3,"GB300"},
+    {0x31fe,"GB110"},
+    {0x3200,"GB112"},
+    {0x3224,"GB112"},
+    {0x323e,"GB112"},
+    {0x3340,"GB120"},
+};
 
 // "Intel Graphics" and friends carry no model information.
 static bool is_generic_gpu_name(const string& n) {
     string l = n;
     for (auto& c : l) c = (char)tolower((unsigned char)c);
     return l.empty() || l == "graphics" || l == "intel graphics" ||
-           l == "device" || l.find("integrated graphics controller") != string::npos;
+           l == "radeon graphics" || l == "device" || l == "vga compatible controller" ||
+           l.find("integrated graphics control") != string::npos;
+}
+
+// The generated table is regenerated from upstream pci.ids and is authoritative
+// whenever it names an actual model; the curated table is the backstop for the
+// rows upstream still records as a bare "Intel Graphics".  Consulting the
+// generated table FIRST matters: upstream now names the Panther Lake b08x block
+// Arc B370/B390, which is more specific than anything hand-written for it.
+static string gpu_name_from_tables(const string& v4, const string& d4) {
+    if (v4.empty() || d4.empty()) return "";
+    uint16_t id = (uint16_t)strtoul(d4.c_str(), nullptr, 16);
+    const char* gen = nullptr;      // generated from upstream pci.ids
+    const char* cur = nullptr;      // curated
+    if (v4 == "8086") {
+        gen = pci_table_lookup(INTEL_GPU_IDS, sizeof(INTEL_GPU_IDS)/sizeof(*INTEL_GPU_IDS), id);
+        cur = pci_table_lookup(INTEL_GPU_NEW, sizeof(INTEL_GPU_NEW)/sizeof(*INTEL_GPU_NEW), id);
+    } else if (v4 == "10de") {
+        gen = pci_table_lookup(NVIDIA_GPU_IDS, sizeof(NVIDIA_GPU_IDS)/sizeof(*NVIDIA_GPU_IDS), id);
+        cur = pci_table_lookup(NVIDIA_GPU_NEW, sizeof(NVIDIA_GPU_NEW)/sizeof(*NVIDIA_GPU_NEW), id);
+    } else if (v4 == "1002") {
+        gen = pci_table_lookup(AMD_GPU_IDS, sizeof(AMD_GPU_IDS)/sizeof(*AMD_GPU_IDS), id);
+        cur = pci_table_lookup(AMD_GPU_NEW, sizeof(AMD_GPU_NEW)/sizeof(*AMD_GPU_NEW), id);
+        if (!cur) cur = pci_table_lookup(AMD_NPU_IDS, sizeof(AMD_NPU_IDS)/sizeof(*AMD_NPU_IDS), id);
+    }
+    if (gen && !is_generic_gpu_name(gen)) return string(gen);
+    if (cur) return string(cur);
+    return gen ? string(gen) : string();
 }
 
 // Render nodes are readable by the "render" group; card nodes usually are not.
@@ -827,6 +3683,114 @@ static string soname_version(const string& stem) {
         if (fallback.empty() && (!target.empty() || file_exists(p))) fallback = "installed";
     }
     return fallback;
+}
+
+// --------------------------------------------------------- ROCm version -----
+//
+// The AMD counterpart to "CUDA :" and "Level Zero :".  It is deliberately a
+// FILE READ, never a dlopen.
+//
+// The tempting route is hipRuntimeGetVersion() out of libamdhip64, but every
+// HIP entry point begins with HIP_INIT, which runs hip::init() -> the full
+// runtime bring-up: amd::Runtime::init(), amd::Device::getDevices() and a
+// context per GPU.  That opens /dev/kfd and every render node, needs the render
+// group, spawns worker threads and WAKES A SUSPENDED dGPU.  Merely asking a
+// monitor for a version string must not do any of that.  (nvmlSystemGet-
+// CudaDriverVersion, by contrast, touches no GPU at all - which is why the
+// NVIDIA path may dlopen and this one may not.)
+//
+// Note also that the three AMD version numbers are NOT interchangeable: the
+// ROCm release (6.4.1) is the one a user recognises; the HIP version (60441134)
+// encodes major*10^7 + minor*10^5 + patch where the patch field is a build date
+// stamp; and hipDriverGetVersion returns the same value as the runtime one.
+// Only the ROCm release is worth printing.
+static string rocm_version() {
+    // 1. /opt/rocm/.info/version, written by the rocm-core package (component
+    //    CORE_RUNTIME, so present on a runtime-only install, mode 0644).
+    //    ROCm <= 6.4.4 writes "6.4.1-123"; 7.0.0+ dropped the -BUILD_ID suffix.
+    //    BUILD_ID defaults to 9999 on unofficial builds, so the suffix is cut
+    //    either way rather than displayed.
+    auto read_info = [](const string& dir) -> string {
+        string v;
+        if (!rd_str(dir + "/.info/version", v)) return "";
+        size_t dash = v.find('-');
+        if (dash != string::npos) v = v.substr(0, dash);
+        v = trim(v);
+        // Accept only N.N[.N[.N]] - anything else is not a version.
+        if (v.empty() || !isdigit((unsigned char)v[0])) return "";
+        int dots = 0;
+        for (char c : v) {
+            if (c == '.') { dots++; continue; }
+            if (!isdigit((unsigned char)c)) return "";
+        }
+        return (dots >= 1 && dots <= 3) ? v : string();
+    };
+
+    if (const char* env = getenv("ROCM_PATH")) {
+        string v = read_info(env);
+        if (!v.empty()) return v;
+    }
+    {
+        string v = read_info("/opt/rocm");
+        if (!v.empty()) return v;
+    }
+    // 2. A versioned install whose /opt/rocm alternatives symlink was never
+    //    made.  Highest version wins.
+    if (dir_exists("/opt")) {
+        // Compare field by field as integers.  Lexicographically "6.10.0" sorts
+        // below "6.9.0", so a string compare would pick the older install the
+        // first time AMD ships a two-digit minor.
+        auto newer = [](const string& a, const string& b) {
+            size_t i = 0, j = 0;
+            while (i < a.size() || j < b.size()) {
+                long x = 0, y = 0;
+                while (i < a.size() && a[i] != '.') x = x * 10 + (a[i++] - '0');
+                while (j < b.size() && b[j] != '.') y = y * 10 + (b[j++] - '0');
+                if (x != y) return x > y;
+                if (i < a.size()) i++;
+                if (j < b.size()) j++;
+            }
+            return false;
+        };
+        string best;
+        for (auto& n : list_dir("/opt")) {
+            if (n.rfind("rocm-", 0) != 0) continue;
+            string v = read_info("/opt/" + n);
+            if (!v.empty() && (best.empty() || newer(v, best))) best = v;
+        }
+        if (!best.empty()) return best;
+    }
+    // 3. Distro-native ROCm (Debian/Ubuntu package it into /usr/lib and ship no
+    //    .info directory at all).  librocm-core's third soname field is
+    //    ROCM_LIBPATCH_VERSION = major*10000 + minor*100 + patch, so
+    //    librocm-core.so.1.0.70204 is ROCm 7.2.4.
+    {
+        // No /lib/<triplet>: it is a symlink to the /usr entry on every
+        // merged-usr distro, and scanning a 1700-entry directory twice to throw
+        // both copies away is pure waste.
+        static const char* DIRS[] = { "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu",
+                                      "/usr/lib64", "/usr/lib", "/opt/rocm/lib" };
+        const string pfx = "librocm-core.so.1.0.";
+        long bestCode = 0;
+        for (const char* d : DIRS) {
+            if (!dir_exists(d)) continue;
+            for (auto& n : list_dir(d)) {
+                if (n.rfind(pfx, 0) != 0) continue;
+                const string digits = n.substr(pfx.size());
+                if (digits.empty() || digits.size() > 6) continue;
+                bool numeric = true;
+                for (char c : digits) if (!isdigit((unsigned char)c)) numeric = false;
+                if (!numeric) continue;
+                long code = atol(digits.c_str());
+                long maj = code / 10000;
+                if (maj < 1 || maj > 99) continue;
+                if (code > bestCode) bestCode = code;   // newest, not first-sorted
+            }
+        }
+        if (bestCode > 0)
+            return sfmt("%ld.%ld.%ld", bestCode / 10000, (bestCode / 100) % 100, bestCode % 100);
+    }
+    return "";      // no ROCm installed - the normal case on a consumer Ryzen
 }
 
 // GuC / HuC firmware version out of debugfs.  i915 and xe use different wording:
@@ -1014,6 +3978,94 @@ struct RaplPerfEvent {
     ~RaplPerfEvent() { if (fd >= 0) close(fd); }
 };
 
+// ------------------------------------------- per-engine GPU busy (perf) -----
+// i915 and xe each register a perf PMU that counts per-engine busy time - the
+// same source intel_gpu_top uses, and far more informative than aggregate
+// RC6/gtidle residency.  Everything is discovered at runtime: the PMU
+// directory, the event list and the unit.  Only events whose .unit file says
+// "ns" are used, so a counter in ticks or an unknown unit is skipped rather
+// than misinterpreted.
+struct EnginePmu {
+    string   label;                 // "rcs0", "vcs0", ...
+    int      fd      = -1;
+    uint64_t prev    = 0;
+    int64_t  prev_ns = 0;
+    bool     primed  = false;
+    Opt      busy_pct;
+
+    void sample() {
+        if (fd < 0) return;
+        uint64_t v = 0;
+        if (read(fd, &v, sizeof(v)) != (ssize_t)sizeof(v)) return;
+        int64_t t = now_ns_mono();
+        if (primed && t > prev_ns) {
+            double dbusy = (double)(v - prev);          // nanoseconds busy
+            double dwall = (double)(t - prev_ns);
+            if (dwall > 0) {
+                double p = 100.0 * dbusy / dwall;
+                if (p < 0) p = 0;
+                if (p > 100) p = 100;
+                busy_pct.set(p);
+            }
+        }
+        prev = v; prev_ns = t; primed = true;
+    }
+};
+
+// Finds the perf PMU belonging to one card: "i915_0000_03_00.0" /
+// "xe_0000_03_00.0" on multi-GPU kernels, or a bare "i915" on older ones.
+static string find_gpu_pmu_dir(const string& driver, const string& bus_id) {
+    const string base = "/sys/bus/event_source/devices";
+    if (!dir_exists(base) || driver.empty()) return "";
+    // i915_pmu.c / xe_pmu.c build the name as "<driver>_<dev_name>" and then
+    // strreplace(':', '_') only - the dot before the PCI function is KEPT, so
+    // the real name is "i915_0000_00_02.0".  Try that first, then the
+    // fully-substituted spelling, then the legacy bare "i915".
+    string colons = bus_id, both = bus_id;
+    for (auto& c : colons) if (c == ':') c = '_';
+    for (auto& c : both)   if (c == ':' || c == '.') c = '_';
+    for (const string& cand : { driver + "_" + colons, driver + "_" + both, driver })
+        if (dir_exists(base + "/" + cand)) return base + "/" + cand;
+    return "";
+}
+
+static void discover_engine_pmus(const string& pmuDir, vector<EnginePmu>& out) {
+    if (pmuDir.empty()) return;
+    long long type = 0;
+    if (!rd_ll(pmuDir + "/type", type)) return;
+    string edir = pmuDir + "/events";
+    if (!dir_exists(edir)) return;
+
+    for (auto& name : list_dir(edir)) {
+        if (name.find('.') != string::npos) continue;        // ".unit" / ".scale"
+        if (name.find("busy") == string::npos) continue;     // engine busy only
+        string unit;
+        // Only a nanosecond counter can become a percentage of wall time.
+        if (!rd_str(edir + "/" + name + ".unit", unit) || unit != "ns") continue;
+        string cfg;
+        if (!rd_str(edir + "/" + name, cfg)) continue;
+        size_t eq = cfg.find("event=");
+        if (eq == string::npos) eq = cfg.find("config=");
+        if (eq == string::npos) continue;
+        eq = cfg.find('=', eq);
+        uint64_t config = strtoull(cfg.c_str() + eq + 1, nullptr, 0);
+
+        struct perf_event_attr attr;
+        memset(&attr, 0, sizeof(attr));
+        attr.type   = (uint32_t)type;
+        attr.size   = sizeof(attr);
+        attr.config = config;
+        int fd = (int)syscall(__NR_perf_event_open, &attr, -1, 0, -1, 0);
+        if (fd < 0) continue;                                 // perf_event_paranoid > 0
+        EnginePmu e;
+        e.label = name;
+        size_t d = e.label.rfind("-busy");
+        if (d != string::npos) e.label.erase(d);
+        e.fd = fd;
+        out.push_back(e);
+    }
+}
+
 // ---------------------------------------------------------------- RAPL ------
 struct RaplDomain {
     string   name;            // package-0, core, uncore, dram, psys ...
@@ -1102,6 +4154,15 @@ struct GtNode {
 };
 
 struct GpuCard {
+    bool            is_amd = false;      // amdgpu: a completely different sysfs surface
+    string          busy_path;           // amdgpu gpu_busy_percent
+    string          mem_busy_path;       // amdgpu mem_busy_percent
+    string          gtt_total_path, gtt_used_path;
+    Opt             sclk_max_mhz;        // parsed once from pp_dpm_sclk
+    string          pcie_bw_path;        // amdgpu pcie_bw
+    long long       prev_pcie_rx = -1, prev_pcie_tx = -1;
+    int64_t         prev_pcie_ns = 0;
+    vector<EnginePmu> engines;           // i915 / xe per-engine busy
     string          card;          // card0
     string          dev_path;      // /sys/class/drm/card0/device
     string          driver;        // xe | i915 | <other>
@@ -1117,9 +4178,14 @@ struct GpuCard {
     string          driver_ver;            // "xe 1.1.0"
     string          driver_desc;           // "Intel Xe2 Graphics"
     string          firmware_ver;          // "GuC 70.29.2  HuC 8.5.4"
+    bool            identity_only = false; // listed, but this backend has no sensors for it
 };
 
-static void discover_gpus(vector<GpuCard>& out) {
+// `nvml_ok` says whether NVML actually loaded.  When it did, NVIDIA cards are
+// left to it; when it did not - the kernel driver is bound but libnvidia-ml.so.1
+// is missing, which is routine inside containers - the card is still listed here
+// so the user sees the hardware rather than an empty table.
+static void discover_gpus(vector<GpuCard>& out, bool nvml_ok) {
     const string drm = "/sys/class/drm";
     if (!dir_exists(drm)) return;
     for (auto& n : list_dir(drm)) {
@@ -1134,9 +4200,51 @@ static void discover_gpus(vector<GpuCard>& out) {
         gc.dev_path = dev;
         gc.driver   = read_link_base(dev + "/driver");
         gc.bus_id   = read_link_base(card + "/device");         // e.g. 0000:00:02.0
-        gc.hwmon    = hwmon_under(dev, gc.driver);
+
+        // NVIDIA cards are reported through NVML, which knows far more about
+        // them than DRM does; listing them here as well would double-count.
+        if (gc.driver == "nvidia" || gc.driver == "nvidia-drm") {
+            if (nvml_ok) continue;
+            gc.identity_only = true;      // name and bus id only; NVML has the rest
+        }
+        // On Jetson Orin /sys/class/drm/card* is the Tegra *display* controller,
+        // not the compute GPU (which is nvgpu on host1x, never a DRM driver).
+        // Reporting it as the GPU would be actively wrong.
+        if (gc.driver == "tegra" || gc.driver == "tegra-udrm" || gc.driver == "tegra-drm") continue;
+
+        gc.hwmon    = hwmon_under(dev, gc.driver);   // "amdgpu" / "xe" / "i915"
+
+        // ---- amdgpu: a direct sensor surface, no residency arithmetic ----
+        if (gc.driver == "amdgpu") {
+            gc.is_amd = true;
+            if (file_exists(dev + "/gpu_busy_percent"))  gc.busy_path     = dev + "/gpu_busy_percent";
+            if (file_exists(dev + "/mem_busy_percent"))  gc.mem_busy_path = dev + "/mem_busy_percent";
+            if (file_exists(dev + "/mem_info_vram_total")) {
+                gc.vram_total_path = dev + "/mem_info_vram_total";
+                gc.vram_used_path  = dev + "/mem_info_vram_used";
+            }
+            if (file_exists(dev + "/mem_info_gtt_total")) {
+                gc.gtt_total_path = dev + "/mem_info_gtt_total";
+                gc.gtt_used_path  = dev + "/mem_info_gtt_used";
+            }
+            // Peak engine clock: the numerically last DPM level in pp_dpm_sclk.
+            // Lines look like "1: 2371Mhz *", and a deep-sleep "S:" line shifts
+            // every index, so parse the values and never the indices.
+            {
+                ifstream f(dev + "/pp_dpm_sclk");
+                string line; double mx = 0;
+                while (getline(f, line)) {
+                    size_t c = line.find(':');
+                    if (c == string::npos) continue;
+                    double v = atof(line.c_str() + c + 1);
+                    if (v > mx) mx = v;
+                }
+                if (mx > 0) gc.sclk_max_mhz.set(mx);
+            }
+        }
 
         // ---- xe driver: device/tileN/gtM/gtidle/idle_residency_ms ----
+        if (!gc.is_amd)
         for (auto& tname : list_dir(dev)) {
             if (tname.rfind("tile", 0) != 0) continue;
             string tpath = dev + "/" + tname;
@@ -1172,7 +4280,7 @@ static void discover_gpus(vector<GpuCard>& out) {
         // card/gt/gtN.  Those are authoritative; the card-level legacy files
         // only describe GT0, so mixing the two sources gives inconsistent
         // residency and frequency between tiles.  Prefer per-GT when present.
-        if (gc.gts.empty()) {
+        if (gc.gts.empty() && !gc.is_amd) {
             string gtdir = card + "/gt";
             if (dir_exists(gtdir)) {
                 for (auto& gname : list_dir(gtdir)) {
@@ -1206,16 +4314,19 @@ static void discover_gpus(vector<GpuCard>& out) {
             }
         }
 
-        if (gc.gts.empty()) continue;   // not a monitorable render device
+        // No residency counters and not amdgpu means there is nothing to sample -
+        // except for an NVIDIA card whose NVML library is missing, which is
+        // listed anyway so the user sees the hardware rather than an empty table.
+        if (gc.gts.empty() && !gc.is_amd && !gc.identity_only) continue;
 
         string v4, d4;
         pci_ids_of(dev, v4, d4);
         string pretty = prefer_bracketed(pci_name_lookup(v4, d4));
-        string builtin = (v4 == "8086") ? intel_gpu_name(d4) : string();
+        string builtin = gpu_name_from_tables(v4, d4);
         if (!pretty.empty() && !is_generic_gpu_name(pretty))
             gc.name = tidy_name(pretty);                       // pci.ids knows the model
         else if (!builtin.empty())
-            gc.name = "Intel " + builtin;                      // curated fallback
+            gc.name = vendor_pretty(v4) + " " + builtin;        // curated fallback
         else if (!v4.empty())
             gc.name = vendor_pretty(v4) + " Graphics [" + v4 + ":" + d4 + "]";
         else
@@ -1253,14 +4364,239 @@ static void discover_gpus(vector<GpuCard>& out) {
 
         // A card with a VRAM memory region is discrete.  boot_vga is a weaker
         // signal (a headless dGPU is not boot_vga either), so use the query.
-        {
+        if (gc.is_amd) {
+            // An APU's "VRAM" is a small BIOS carveout; a real card has GiBs.
+            Opt vt;
+            if (!gc.vram_total_path.empty() &&
+                rd_opt_ll(gc.vram_total_path, vt, 1.0 / (1024.0 * 1024.0)))
+                gc.discrete = vt.v > 2048.0;
+        } else {
             VramInfo vi = query_vram(gc.render_node, gc.driver);
             gc.discrete = vi.total_mib.has && vi.total_mib.v > 0;
         }
         if (gc.bus_id.empty()) gc.bus_id = NA;
+        if (!gc.is_amd)
+            discover_engine_pmus(find_gpu_pmu_dir(gc.driver, gc.bus_id), gc.engines);
+        else if (file_exists(dev + "/pcie_bw"))
+            gc.pcie_bw_path = dev + "/pcie_bw";
 
         out.push_back(gc);
     }
+}
+
+// -------------------------------------------------- Jetson / Tegra (Orin) ---
+//
+// Orin's compute GPU is nvgpu, a host1x platform device.  It is not a DRM
+// driver, NVML does not exist on JetPack 5/6 (NVIDIA: "NVML is not supported on
+// Jetson"), and its DRM card node is the display controller.  So it gets its
+// own sysfs backend.
+//
+// Jetson THOR is deliberately NOT handled here: it ships the open-RM driver on
+// PCI and is an ordinary NVML device, so it falls through to the NVML path
+// above with the same shared-memory handling as DGX Spark.
+
+struct TegraGpu {
+    bool   present = false;
+    string devfreq;        // /sys/class/devfreq/17000000.gpu
+    string load_path;      // per-mille, 0..1000
+    string name = "NVIDIA Tegra GPU";
+};
+
+// Thor's test, straight out of jetson-stats: the GPU devfreq domain is named
+// gpu-gpc-0 rather than <address>.gpu.
+static bool tegra_is_thor() {
+    return dir_exists("/sys/class/devfreq/gpu-gpc-0");
+}
+
+// Is this actually an NVIDIA Tegra?  Without this gate any ARM board with a
+// devfreq-managed GPU matches - a Rockchip RK3588's Mali sits at
+// /sys/class/devfreq/fb000000.gpu with of_node "gpu" - and would be printed as
+// an "NVIDIA Tegra GPU" running "nvgpu".  A wrong vendor is worse than N/A.
+static bool platform_is_tegra() {
+    for (const char* p : { "/proc/device-tree/compatible",
+                           "/sys/firmware/devicetree/base/compatible" }) {
+        string sp(p);
+        ifstream f(xr(sp), ios::binary);
+        if (!f) continue;
+        // The property is a list of NUL-separated strings, so read it whole.
+        string blob((istreambuf_iterator<char>(f)), istreambuf_iterator<char>());
+        if (blob.find("nvidia,tegra") != string::npos) return true;
+    }
+    return false;
+}
+
+static void discover_tegra_gpu(TegraGpu& t) {
+    if (tegra_is_thor()) return;                   // handled by NVML
+    const string base = "/sys/class/devfreq";
+    if (!dir_exists(base)) return;
+    // Never hardcode 17000000 - the address differs across Orin Nano/NX/AGX.
+    // Match the device-tree node name instead, as jetson-stats does.
+    for (auto& n : list_dir(base)) {
+        string p = base + "/" + n;
+        string of;
+        rd_str(p + "/device/of_node/name", of);
+        // gv11b/gp10b/ga10b/gb10b are NVIDIA die names and identify a Tegra on
+        // their own.  A bare "gpu" of_node does not - a Rockchip RK3588's Mali
+        // has exactly that - so the loose matches need the device-tree gate.
+        bool named = (of == "gv11b" || of == "gp10b" || of == "ga10b" || of == "gb10b");
+        bool loose = (of == "gpu"   || n.find(".gpu") != string::npos);
+        if (!named && !(loose && platform_is_tegra())) continue;
+        t.present = true;
+        t.devfreq = p;
+        // ga10b is Orin's GPU die, gv11b Xavier's, gp10b the TX2's.
+        if      (of == "ga10b") t.name = "NVIDIA Orin GPU";
+        else if (of == "gv11b") t.name = "NVIDIA Xavier GPU";
+        else if (of == "gp10b") t.name = "NVIDIA Tegra X2 GPU";
+        for (const string& cand : { p + "/device/load",
+                                    string("/sys/devices/platform/gpu.0/load"),
+                                    string("/sys/devices/gpu.0/load") })
+            if (file_exists(cand)) { t.load_path = cand; break; }
+        break;
+    }
+}
+
+// ------------------------------------------- INA3221 / INA238 power rails ---
+//
+// Two unit traps live here and both are worth 1000x:
+//   * INA3221 exposes NO power attribute.  P(mW) = in<c>_input(mV) * curr<c>_input(mA) / 1000.
+//   * INA238 (Thor's carrier-board monitor) DOES expose power1_input, in MICROWATTS.
+struct PowerRail { string label; double watts = 0; };
+
+static void read_ina_rails(vector<PowerRail>& out) {
+    const string i2c = "/sys/bus/i2c/devices";
+    if (!dir_exists(i2c)) return;
+    for (auto& dev : list_dir(i2c)) {
+        string dp = i2c + "/" + dev;
+        string chip;
+        if (!rd_str(dp + "/name", chip)) continue;
+        bool is3221 = (chip == "ina3221");
+        bool is238  = (chip == "ina238" || chip == "ina226" || chip == "ina219");
+        if (!is3221 && !is238) continue;
+        string hw = dp + "/hwmon";
+        if (!dir_exists(hw)) continue;
+        for (auto& hn : list_dir(hw)) {
+            string h = hw + "/" + hn;
+            for (int c = 1; c <= 7; c++) {
+                string label;
+                rd_str(sfmt("%s/in%d_label", h.c_str(), c), label);
+                if (c == 7) continue;                    // "sum of shunt voltages", not a rail
+                if (label == "NC") continue;             // not connected
+                long long uw = 0;
+                PowerRail r;
+                r.label = label.empty() ? sfmt("%s ch%d", chip.c_str(), c) : label;
+                if (is238 && rd_ll(sfmt("%s/power%d_input", h.c_str(), c), uw) && uw > 0) {
+                    r.watts = (double)uw / 1e6;          // microwatts
+                } else {
+                    long long mv = 0, ma = 0;
+                    if (!rd_ll(sfmt("%s/in%d_input",   h.c_str(), c), mv)) continue;
+                    if (!rd_ll(sfmt("%s/curr%d_input", h.c_str(), c), ma)) continue;
+                    r.watts = (double)mv * (double)ma / 1e6;   // mV * mA -> W
+                }
+                out.push_back(r);
+            }
+        }
+    }
+}
+
+// Which single device, if any, a rail measures.
+//
+// Substring matching is not good enough here: Orin Nano and Orin NX label their
+// combined rail VDD_CPU_GPU_CV, which contains both "CPU" and "GPU", so a naive
+// find() would report one measurement as both the CPU's power and the GPU's.
+// A rail that spans more than one domain is shown as a labelled sub-unit and
+// never as a device's power.
+enum RailDomain { RAIL_OTHER, RAIL_CPU, RAIL_GPU };
+
+// Rail labels are board-specific and not consistently cased, so every test on
+// one goes through here rather than calling find() on the raw string.
+static bool rail_mentions(const string& label, const char* what) {
+    string l = label;
+    for (auto& c : l) c = (char)toupper((unsigned char)c);
+    return l.find(what) != string::npos;
+}
+
+static RailDomain rail_domain(const string& label) {
+    bool cpu = rail_mentions(label, "CPU");
+    bool gpu = rail_mentions(label, "GPU");
+    if (cpu && gpu) return RAIL_OTHER;          // e.g. VDD_CPU_GPU_CV - shared
+    if (cpu) return RAIL_CPU;                   // VDD_CPU, VDD_CPU_CV
+    // VDD_GPU_SOC covers the GPU and the SOC island together, but the GPU is the
+    // dominant consumer and NVIDIA's own tools attribute it to the GPU.
+    if (gpu) return RAIL_GPU;
+    return RAIL_OTHER;
+}
+
+// How a rail should be described next to the power it reports.
+static string rail_note(const string& label) {
+    RailDomain d = rail_domain(label);
+    if (d == RAIL_OTHER && rail_mentions(label, "CPU") && rail_mentions(label, "GPU"))
+        return "  (shared CPU+GPU rail)";
+    if (d == RAIL_GPU && rail_mentions(label, "SOC"))
+        return "  (GPU + SOC island)";
+    return "";
+}
+
+// A rail named VIN / POM_5V_IN / VDD_IN is the board total and REPLACES the
+// module rails; only when none exists is summing them correct.
+static Opt total_rail_watts(const vector<PowerRail>& rails) {
+    static const char* TOTALS[] = { "VIN", "POM_5V_IN", "VDD_IN" };
+    for (const char* want : TOTALS)
+        for (const auto& r : rails)
+            if (r.label == want) return Opt(r.watts);
+    if (rails.empty()) return Opt();
+    double sum = 0;
+    for (const auto& r : rails) sum += r.watts;
+    return Opt(sum);
+}
+
+// ------------------------------------------------------ Grace CPU power -----
+//
+// Grace and Grace-Hopper *servers* expose an ACPI power meter: power1_average is
+// already in microWATTS, so there is no energy-delta arithmetic as with RAPL.
+// GB10 (DGX Spark) does NOT have it - NVIDIA has stated there is no method to
+// monitor CPU power and no plans to expose the rails - so this scan correctly
+// finds nothing there and the field stays N/A.
+// Grace platforms expose SEVERAL meters at once - one per socket for the CPU
+// module, one for SysIO, and on GH200 one for the whole module including the
+// GPU and its HBM.  Taking whichever hwmon node sorts first would print a
+// GH200's ~450 W module draw in the CPU row, so the rail is selected by name:
+// only a meter whose power1_oem_info names the CPU or Grace is accepted, and
+// anything else is left as N/A.
+static Opt grace_cpu_watts(string& label_out, Opt& cap_out) {
+    const string base = "/sys/class/hwmon";
+    if (!dir_exists(base)) return Opt();
+    double watts = 0, cap = 0;
+    int    found = 0;
+    bool   haveCap = false;
+    for (auto& n : list_dir(base)) {
+        string h = base + "/" + n;
+        string p = h + "/device";
+        string drv;
+        rd_str(h + "/name", drv);
+        if (drv != "power_meter") continue;        // the ACPI power-meter driver
+        long long uw = 0;
+        if (!rd_ll(p + "/power1_average", uw)) continue;
+        string oem;
+        if (!rd_str(p + "/power1_oem_info", oem)) continue;
+        string u = oem;
+        for (auto& c : u) c = (char)toupper((unsigned char)c);
+        // "Grace Power Socket 0" / "CPU Power" - but never "Module Power",
+        // which on GH200 covers the GPU and its HBM as well.
+        if (u.find("MODULE") != string::npos) continue;
+        if (u.find("CPU") == string::npos && u.find("GRACE") == string::npos) continue;
+        // A Grace CPU Superchip publishes one meter per socket.  Returning the
+        // first would report half the package draw as the whole CPU's, so every
+        // matching meter is summed.
+        watts += (double)uw / 1e6;
+        found++;
+        Opt c;
+        if (rd_opt_ll(p + "/power1_cap", c, 1e-6) && c.has) { cap += c.v; haveCap = true; }
+        if (found == 1) label_out = oem;
+    }
+    if (found == 0) return Opt();
+    if (found > 1)  label_out = sfmt("%d CPU power meters (summed)", found);
+    if (haveCap) cap_out.set(cap);
+    return Opt(watts);
 }
 
 // ---------------------------------------------------------------- NPU -------
@@ -1296,8 +4632,10 @@ static void discover_npus(vector<NpuDev>& out) {
         d.driver   = read_link_base(d.dev_path + "/driver");
         d.bus_id   = read_link_base(d.path + "/device");
         d.hwmon    = hwmon_under(d.dev_path);
-        if      (file_exists(d.path + "/npu_busy_time_us"))          d.busy_path = d.path + "/npu_busy_time_us";
-        else if (file_exists(d.dev_path + "/npu_busy_time_us"))      d.busy_path = d.dev_path + "/npu_busy_time_us";
+        for (const char* c : { "/npu_busy_time_us", "/npu_busy_time" }) {
+            if (file_exists(d.path + c))     { d.busy_path = d.path + c;     break; }
+            if (file_exists(d.dev_path + c)) { d.busy_path = d.dev_path + c; break; }
+        }
         // Runtime-PM fallback for kernels older than 6.10, which have no
         // npu_busy_time_us.  Units are milliseconds, and it measures "device
         // resumed" rather than "jobs in flight", so it is only a coarse proxy.
@@ -1308,8 +4646,20 @@ static void discover_npus(vector<NpuDev>& out) {
 
         d.devnode = "/dev/accel/" + n;
         if (!file_exists(d.devnode)) d.devnode.clear();
-        rd_str("/sys/module/intel_vpu/version", d.driver_ver);
-        if (d.driver_ver.empty()) rd_str("/sys/module/ivpu/version", d.driver_ver);
+        if (d.driver == "amdxdna") {
+            // AMD XDNA (Ryzen AI). sysfs carries identity only; utilization
+            // lives behind DRM_IOCTL_AMDXDNA_GET_INFO / QUERY_SENSORS.
+            rd_str("/sys/module/amdxdna/version", d.driver_ver);
+            rd_str(d.dev_path + "/fw_version", d.firmware_ver);
+            string vbnv, dtype;
+            rd_str(d.dev_path + "/vbnv", vbnv);
+            rd_str(d.dev_path + "/device_type", dtype);
+            if (!vbnv.empty()) d.name = "AMD " + tidy_name(vbnv);
+            (void)dtype;
+        } else {
+            rd_str("/sys/module/intel_vpu/version", d.driver_ver);
+            if (d.driver_ver.empty()) rd_str("/sys/module/ivpu/version", d.driver_ver);
+        }
 
         // Firmware build string (debugfs, root only).
         if (!d.bus_id.empty()) {
@@ -1333,10 +4683,16 @@ static void discover_npus(vector<NpuDev>& out) {
 
         string v4, d4;
         pci_ids_of(d.dev_path, v4, d4);
-        string pretty = pci_name_lookup(v4, d4);
-        if (!pretty.empty())      d.name = tidy_name(prefer_bracketed(pretty));
-        else if (!v4.empty())     d.name = vendor_pretty(v4) + " NPU [" + v4 + ":" + d4 + "]";
-        else                      d.name = "Compute Accelerator";
+        string pretty  = prefer_bracketed(pci_name_lookup(v4, d4));
+        string builtin = gpu_name_from_tables(v4, d4);
+        if (!pretty.empty() && !is_generic_gpu_name(pretty))
+            d.name = tidy_name(pretty);
+        else if (!builtin.empty())
+            d.name = vendor_pretty(v4) + " " + builtin;
+        else if (!v4.empty())
+            d.name = vendor_pretty(v4) + " NPU [" + v4 + ":" + d4 + "]";
+        else
+            d.name = "Compute Accelerator";
         if (d.bus_id.empty()) d.bus_id = NA;
         if (d.driver.empty()) d.driver = "accel";
         out.push_back(d);
@@ -1350,6 +4706,9 @@ struct LinuxState {
     RaplPerfEvent         perf_pkg, perf_gpu;   // unprivileged watts fallback
     vector<GpuCard>       gpus;
     vector<NpuDev>        npus;
+    NvmlState             nvml;            // NVIDIA: GeForce, datacenter, GB10, Thor
+    TegraGpu              tegra;           // Jetson Orin (no NVML on JetPack 5/6)
+    bool                  have_ina = false;   // Jetson power rails present
     string                cpu_name = "CPU";
     string                cpu_gov  = "";
     string                kernel   = "";
@@ -1362,12 +4721,13 @@ struct LinuxState {
 static void linux_init(LinuxState& st) {
     // CPU model name
     {
-        ifstream f("/proc/cpuinfo");
+        const string cpuinfo = "/proc/cpuinfo";
+        ifstream f(xr(cpuinfo));
         string line;
         while (getline(f, line)) {
             if (line.rfind("model name", 0) == 0) {
                 size_t c = line.find(':');
-                if (c != string::npos) st.cpu_name = tidy_name(line.substr(c + 1));
+                if (c != string::npos) st.cpu_name = tidy_cpu_name(line.substr(c + 1));
                 break;
             }
         }
@@ -1390,6 +4750,7 @@ static void linux_init(LinuxState& st) {
             rd_opt_ll("/sys/devices/system/cpu/cpu" + to_string(i) + "/cpufreq/cpuinfo_max_freq",
                       st.core_max_mhz[(size_t)i], 1.0 / 1000.0);
         st.core_types = detect_core_types_linux(ncpu);
+        if (st.core_types.empty()) st.core_types = detect_core_types_amd(ncpu);
     }
 
     discover_rapl(st.rapl);
@@ -1400,8 +4761,16 @@ static void linux_init(LinuxState& st) {
         st.perf_pkg.sample();
         st.perf_gpu.sample();
     }
-    discover_gpus(st.gpus);
+    // NVML first: whether it loaded decides how NVIDIA DRM cards are handled.
+    nvml_init(st.nvml);
+    discover_gpus(st.gpus, st.nvml.lib.ok);
     discover_npus(st.npus);
+    discover_tegra_gpu(st.tegra);
+    {
+        vector<PowerRail> probe;
+        read_ina_rails(probe);
+        st.have_ina = !probe.empty();
+    }
 
     // ---- software stack inventory ----
     {
@@ -1409,11 +4778,46 @@ static void linux_init(LinuxState& st) {
         v.os     = read_os_pretty_name();
         v.kernel = st.kernel.empty() ? string() : ("kernel " + st.kernel);
         rd_str("/sys/devices/system/cpu/cpu0/microcode/version", v.cpu_microcode);
-        if (!st.gpus.empty()) {
-            v.gpu_driver      = st.gpus[0].driver_ver;
-            v.gpu_driver_desc = st.gpus[0].driver_desc;
-            v.gpu_firmware    = st.gpus[0].firmware_ver;
+        // The header describes ONE GPU, and on a hybrid machine that has to be
+        // the discrete card: it is the one doing the work, and its driver and
+        // compute runtime are what a bug report needs.  Card order says nothing
+        // - on an Intel-iGPU + Radeon laptop card0 is the iGPU - so the discrete
+        // card is picked explicitly, with card0 as the fallback.
+        {
+            const GpuCard* primary = nullptr;
+            for (const auto& g : st.gpus) {
+                if (!primary) primary = &g;
+                // identity_only means an NVIDIA card on the proprietary driver
+                // whose NVML is missing.  query_vram only speaks xe and i915, so
+                // such a card always reports discrete == false even when it is a
+                // dGPU - without this it would lose to an iGPU at card0 and the
+                // header would name Intel's driver on an NVIDIA machine.
+                if (g.discrete || g.identity_only) { primary = &g; break; }
+            }
+            if (primary) {
+                v.gpu_driver      = primary->driver_ver;
+                v.gpu_driver_desc = primary->driver_desc;
+                v.gpu_firmware    = primary->firmware_ver;
+                const string& d   = primary->driver;
+                if      (d == "amdgpu")                        v.gpu_vendor = "amd";
+                else if (d == "xe" || d == "i915")             v.gpu_vendor = "intel";
+                else if (d == "nvidia" || d == "nvidia-drm")   v.gpu_vendor = "nvidia";
+            } else if (!st.nvml.driver_ver.empty()) {
+                v.gpu_driver = "nvidia " + st.nvml.driver_ver;
+            }
         }
+        // NVML loading at all means an NVIDIA GPU is present and driving.
+        if (!st.nvml.gpus.empty()) v.gpu_vendor = "nvidia";
+        // Jetson Orin is NVIDIA silicon even though it has no NVML and never
+        // appears under DRM - naming Intel's runtime beside it would be absurd.
+        if (st.tegra.present) v.gpu_vendor = "nvidia";
+        v.cuda = st.nvml.cuda_ver;
+        v.nvml = st.nvml.nvml_ver;
+        // Only asked on an AMD machine.  ROCm packages turn up on mixed ML
+        // workstations, and reporting one on an NVIDIA box would put an AMD
+        // runtime label next to an "nvidia" driver field.  This also keeps the
+        // directory scan off every non-AMD machine.
+        if (v.gpu_vendor == "amd") v.rocm = rocm_version();
         if (!st.npus.empty()) {
             v.npu_driver   = st.npus[0].driver_ver;
             v.npu_firmware = st.npus[0].firmware_ver;
@@ -1453,7 +4857,10 @@ static void linux_sample(LinuxState& st, Sample& s) {
     else if (g_rapl_blocked)
         s.power_hint = "power needs root - RAPL energy_uj is 0400 (CVE-2020-8694).  "
                        "Run 'sudo xpu-top', or set kernel.perf_event_paranoid=0.";
-    else if (!g_rapl_present)
+    else if (!g_rapl_present && XPU_X86)
+        // RAPL is an x86 interface.  Telling a Grace or Jetson user to load
+        // intel_rapl_msr would just send them chasing a module that will never
+        // exist on their machine, so the hint is x86-only.
         s.power_hint = "no RAPL domains under /sys/class/powercap "
                        "(load intel_rapl_msr / intel_rapl_common).";
 
@@ -1484,8 +4891,12 @@ static void linux_sample(LinuxState& st, Sample& s) {
         if ((size_t)i < st.core_types.size()) su.core_type = st.core_types[(size_t)i];
         if ((size_t)i < st.core_max_mhz.size()) su.clock_max_mhz = st.core_max_mhz[(size_t)i];
         if (st.prev_cpu.count(key)) su.util_pct.set(cpu_delta_pct(st.prev_cpu[key], cur[key]));
+        // amd-pstate implements no .get, so scaling_cur_freq falls back to the
+        // nominal TSC frequency on an idle CPU - a wrong-but-plausible number.
+        // cpuinfo_avg_freq returns EINVAL instead of lying, so prefer it.
         Opt f;
-        if (rd_opt_ll("/sys/devices/system/cpu/" + key + "/cpufreq/scaling_cur_freq", f, 1.0 / 1000.0))
+        if (rd_opt_ll("/sys/devices/system/cpu/" + key + "/cpufreq/cpuinfo_avg_freq", f, 1.0/1000.0) ||
+            rd_opt_ll("/sys/devices/system/cpu/" + key + "/cpufreq/scaling_cur_freq", f, 1.0/1000.0))
             su.clock_mhz = f;
         cpu.subs.push_back(su);
     }
@@ -1513,44 +4924,65 @@ static void linux_sample(LinuxState& st, Sample& s) {
     }
 
     // memory
-    {
-        ifstream mi("/proc/meminfo");
-        string k; long long v; string u;
-        double total = -1, avail = -1;
-        while (mi >> k >> v >> u) {
-            if      (k == "MemTotal:")     total = v / 1024.0;
-            else if (k == "MemAvailable:") avail = v / 1024.0;
-        }
-        if (total > 0) cpu.mem_total_mib.set(total);
-        if (total > 0 && avail >= 0) cpu.mem_used_mib.set(total - avail);
-    }
+    system_mem_mib(cpu.mem_total_mib, cpu.mem_used_mib);
 
     // temperature
     {
         string hw = hwmon_by_name({"coretemp", "k10temp", "zenpower"});
         bool got = false;
         if (!hw.empty()) {
-            for (int i = 1; i <= 8 && !got; i++) {
-                string lbl;
-                rd_str(hw + "/temp" + to_string(i) + "_label", lbl);
+            // Intel coretemp labels the package "Package id 0".  k10temp labels
+            // channel 0 "Tctl" and, only on the handful of Zen 1/2 parts that
+            // carry a firmware offset, channel 1 "Tdie" - prefer Tdie when it
+            // exists, because Tctl on those parts is offset by up to +27 C.
+            Opt tctl, tdie, pkg;
+            for (int i = 1; i <= 8; i++) {
                 long long mv;
                 if (!rd_ll(hw + "/temp" + to_string(i) + "_input", mv)) continue;
-                if (i == 1 || lbl.find("Package") != string::npos || lbl.find("Tctl") != string::npos) {
-                    cpu.temp_c.set(mv / 1000.0);
-                    got = true;
-                }
+                string lbl;
+                rd_str(hw + "/temp" + to_string(i) + "_label", lbl);
+                if      (lbl == "Tdie")                        tdie.set(mv / 1000.0);
+                else if (lbl == "Tctl")                        tctl.set(mv / 1000.0);
+                else if (lbl.find("Package") != string::npos)  pkg.set(mv / 1000.0);
+                else if (i == 1 && !pkg.has)                   pkg.set(mv / 1000.0);
             }
+            if      (tdie.has) { cpu.temp_c = tdie; got = true; }
+            else if (tctl.has) { cpu.temp_c = tctl; got = true; }
+            else if (pkg.has)  { cpu.temp_c = pkg;  got = true; }
         }
         if (!got) {
-            for (int i = 0; i < 24; i++) {
-                string base = "/sys/class/thermal/thermal_zone" + to_string(i);
-                string type;
-                if (!rd_str(base + "/type", type)) break;
-                if (type.find("x86_pkg_temp") == string::npos &&
-                    type.find("cpu")          == string::npos &&
-                    type.find("soc")          == string::npos) continue;
-                long long mv;
-                if (rd_ll(base + "/temp", mv)) { cpu.temp_c.set(mv / 1000.0); break; }
+            // Zone numbering is not contiguous, and the names are platform
+            // specific and inconsistently cased ("x86_pkg_temp", "CPU-therm" on
+            // Jetson), so enumerate and match case-insensitively.
+            //
+            // Two passes, because list_dir sorts lexicographically and an Orin
+            // exposes CPU-therm alongside SOC0/1/2-therm: a single pass would
+            // silently return whichever zone sorted first.  A true CPU sensor
+            // always wins; an SOC sensor is only a last resort and says so.
+            for (int pass = 0; pass < 2 && !cpu.temp_c.has; pass++) {
+                for (auto& z : list_dir("/sys/class/thermal")) {
+                    if (z.rfind("thermal_zone", 0) != 0) continue;
+                    string base = "/sys/class/thermal/" + z;
+                    string type;
+                    if (!rd_str(base + "/type", type)) continue;
+                    string lower = type;
+                    for (auto& c : lower) c = (char)tolower((unsigned char)c);
+                    bool isCpu = lower.find("x86_pkg_temp") != string::npos ||
+                                 lower.find("cpu")          != string::npos;
+                    bool isSoc = lower.find("soc")          != string::npos;
+                    if (pass == 0 ? !isCpu : !(isSoc && !isCpu)) continue;
+                    long long mv;
+                    // An offline Tegra sensor reads as a large negative value.
+                    if (rd_ll(base + "/temp", mv) && mv > -200000) {
+                        cpu.temp_c.set(mv / 1000.0);
+                        SubUnit su;
+                        su.owner = "CPU";
+                        su.name  = "thermal zone '" + type + "'"
+                                 + (pass ? "  (no CPU zone found)" : "");
+                        cpu.subs.push_back(su);
+                        break;
+                    }
+                }
             }
         }
     }
@@ -1568,7 +5000,7 @@ static void linux_sample(LinuxState& st, Sample& s) {
             }
             SubUnit su;
             su.owner   = "CPU";
-            su.name    = "rapl:" + d.name + (d.readable ? "" : "  (energy_uj not readable - run as root)");
+            su.name    = "rapl:" + d.name + (d.readable ? "" : "  (needs root)");
             su.power_w = d.watts;
             cpu.subs.push_back(su);
         }
@@ -1579,6 +5011,45 @@ static void linux_sample(LinuxState& st, Sample& s) {
         else if (psysLim.has) cpu.power_limit_w = psysLim;
 
         for (auto& d : st.rapl) if (d.name == "psys" && d.watts.has) s.system_power_w = d.watts;  // JSON only
+    }
+
+    // ---- ARM CPU power: Grace ACPI power meter, or Jetson INA rails ----
+    // Neither platform has RAPL, so this only ever runs when the loop above
+    // found nothing.  On GB10 (DGX Spark) both probes come back empty and the
+    // field stays N/A - NVIDIA has said the CPU rails are not exposed.
+    if (!cpu.power_w.has) {
+        string rail;
+        Opt cap;
+        Opt gw = grace_cpu_watts(rail, cap);
+        if (gw.has) {
+            cpu.power_w = gw;
+            if (cap.has && !cpu.power_limit_w.has) cpu.power_limit_w = cap;
+            SubUnit su;
+            su.owner   = "CPU";
+            su.name    = "acpi power meter" + (rail.empty() ? string() : (": " + rail));
+            su.power_w = gw;
+            cpu.subs.push_back(su);
+        } else if (st.have_ina) {
+            vector<PowerRail> rails;
+            read_ina_rails(rails);
+            for (const auto& r : rails) {
+                SubUnit su;
+                su.owner   = "CPU";
+                su.name    = "rail " + r.label + rail_note(r.label);
+                su.power_w = Opt(r.watts);
+                cpu.subs.push_back(su);
+                if (rail_domain(r.label) == RAIL_CPU && !cpu.power_w.has)
+                    cpu.power_w.set(r.watts);
+            }
+            Opt tot = total_rail_watts(rails);
+            if (tot.has) {
+                SubUnit su;
+                su.owner   = "CPU";
+                su.name    = "board total (all rails)";
+                su.power_w = tot;
+                cpu.subs.push_back(su);
+            }
+        }
     }
 
     build_core_classes(cpu);
@@ -1600,9 +5071,141 @@ static void linux_sample(LinuxState& st, Sample& s) {
         {
             SubUnit su;
             su.owner = "GPU" + to_string(gidx);
-            su.name  = "pci " + gc.bus_id + (gc.discrete ? "  (discrete)" : "  (integrated)");
+            su.name  = "pci " + gc.bus_id
+                     + (gc.identity_only ? "" : (gc.discrete ? "  (discrete)" : "  (integrated)"));
             g.subs.push_back(su);
         }
+        if (gc.identity_only) {
+            // The NVIDIA kernel driver is bound but libnvidia-ml.so.1 is not
+            // installed (common inside containers), so there is no interface to
+            // read this card's sensors from.  Say so instead of showing a row of
+            // unexplained N/As.
+            SubUnit su;
+            su.owner = "GPU" + to_string(gidx);
+            su.name  = "sensors need NVML - install libnvidia-ml.so.1";
+            g.subs.push_back(su);
+            g.driver   = "nvidia";
+            g.mem_kind = NA;
+            s.devices.push_back(g);
+            gidx++;
+            continue;
+        }
+
+        if (gc.is_amd) {
+            // amdgpu reports activity directly from the SMU.  Every sensor read
+            // goes through pm_runtime and returns EPERM on a suspended card, so
+            // a failed read means "unavailable", never zero.
+            Opt b;
+            if (!gc.busy_path.empty() && rd_opt_ll(gc.busy_path, b)) g.util_pct = b;
+            if (!gc.mem_busy_path.empty()) {
+                Opt mb;
+                if (rd_opt_ll(gc.mem_busy_path, mb)) {
+                    SubUnit su;
+                    su.owner = "GPU" + to_string(gidx);
+                    su.name  = "memory controller busy";
+                    su.util_pct = mb;
+                    g.subs.push_back(su);
+                }
+            }
+            const double B2M = 1.0 / (1024.0 * 1024.0);
+            if (gc.discrete) {
+                Opt vt, vu;
+                if (rd_opt_ll(gc.vram_total_path, vt, B2M)) g.mem_total_mib = vt;
+                if (rd_opt_ll(gc.vram_used_path,  vu, B2M)) g.mem_used_mib  = vu;
+            } else if (!gc.gtt_total_path.empty()) {
+                // On an APU the carveout is not the usable pool - GTT is.
+                Opt gt, gu;
+                if (rd_opt_ll(gc.gtt_total_path, gt, B2M)) g.mem_total_mib = gt;
+                if (rd_opt_ll(gc.gtt_used_path,  gu, B2M)) g.mem_used_mib  = gu;
+                g.mem_kind = "GTT";
+            }
+            if (gc.sclk_max_mhz.has) g.clock_max_mhz = gc.sclk_max_mhz;
+            if (!gc.hwmon.empty()) {
+                Opt f;
+                if (rd_opt_ll(gc.hwmon + "/freq1_input", f, 1e-6) && f.v > 0) g.clock_cur_mhz = f;
+                Opt p;
+                if      (rd_opt_ll(gc.hwmon + "/power1_average", p, 1e-6) && p.v > 0) g.power_w = p;
+                else if (rd_opt_ll(gc.hwmon + "/power1_input",   p, 1e-6) && p.v > 0) g.power_w = p;
+                Opt cap;
+                if (rd_opt_ll(gc.hwmon + "/power1_cap", cap, 1e-6) && cap.v > 0) g.power_limit_w = cap;
+                Opt dflt;
+                if (rd_opt_ll(gc.hwmon + "/power1_cap_default", dflt, 1e-6) && dflt.v > 0) {
+                    if (!g.power_limit_w.has) g.power_limit_w = dflt;
+                    SubUnit su;
+                    su.owner = "GPU" + to_string(gidx);
+                    su.name  = "board default power cap";
+                    su.power_w = dflt;
+                    g.subs.push_back(su);
+                }
+                // temp1/2/3 are edge/junction/mem, and the mapping is not fixed
+                // across ASICs - read the labels instead of assuming.
+                for (int i = 1; i <= 4; i++) {
+                    Opt tc;
+                    if (!rd_opt_ll(gc.hwmon + "/temp" + to_string(i) + "_input", tc, 1e-3)) continue;
+                    string lbl;
+                    rd_str(gc.hwmon + "/temp" + to_string(i) + "_label", lbl);
+                    if (lbl.empty() || lbl == "edge") { if (!g.temp_c.has) g.temp_c = tc; }
+                    if (!lbl.empty() && lbl != "edge") {
+                        SubUnit su;
+                        su.owner = "GPU" + to_string(gidx);
+                        su.name  = "temp " + lbl + sfmt(" %.0fC", tc.v);
+                        g.subs.push_back(su);
+                    }
+                }
+                Opt fan;
+                if (rd_opt_ll(gc.hwmon + "/fan1_input", fan) && fan.v > 0) {
+                    SubUnit su;
+                    su.owner = "GPU" + to_string(gidx);
+                    su.name  = sfmt("fan %.0f RPM", fan.v);
+                    g.subs.push_back(su);
+                }
+            }
+            // pcie_bw: "<rx packets> <tx packets> <max payload bytes>" since boot.
+            if (!gc.pcie_bw_path.empty()) {
+                ifstream f(gc.pcie_bw_path);
+                long long rx = 0, tx = 0, mps = 0;
+                if (f >> rx >> tx >> mps && mps > 0) {
+                    int64_t tn = now_ns_mono();
+                    if (gc.prev_pcie_rx >= 0 && tn > gc.prev_pcie_ns) {
+                        double dt = (tn - gc.prev_pcie_ns) / 1e9;
+                        double mb = ((double)(rx - gc.prev_pcie_rx) +
+                                     (double)(tx - gc.prev_pcie_tx)) * (double)mps
+                                    / (1024.0 * 1024.0);
+                        if (dt > 0 && mb >= 0) {
+                            SubUnit su;
+                            su.owner = "GPU" + to_string(gidx);
+                            su.name  = sfmt("pcie bandwidth %.0f MiB/s", mb / dt);
+                            g.subs.push_back(su);
+                        }
+                    }
+                    gc.prev_pcie_rx = rx; gc.prev_pcie_tx = tx; gc.prev_pcie_ns = tn;
+                }
+            }
+            {
+                string lvl;
+                if (rd_str(gc.dev_path + "/power_dpm_force_performance_level", lvl) && !lvl.empty()) {
+                    SubUnit su;
+                    su.owner = "GPU" + to_string(gidx);
+                    su.name  = "performance level: " + lvl;
+                    g.subs.push_back(su);
+                }
+            }
+            s.devices.push_back(g);
+            gidx++;
+            continue;                      // skip the Intel GT / VRAM-ioctl path
+        }
+
+        // Per-engine busy from the DRM perf PMU - the intel_gpu_top view.
+        for (auto& e : gc.engines) {
+            e.sample();
+            if (!e.busy_pct.has) continue;
+            SubUnit su;
+            su.owner    = "GPU" + to_string(gidx);
+            su.name     = "engine " + e.label;
+            su.util_pct = e.busy_pct;
+            g.subs.push_back(su);
+        }
+
         int64_t t = now_ns_mono();
         double bestUtil = -1, actSum = 0, maxSum = 0;
         int actCnt = 0, maxCnt = 0;
@@ -1663,7 +5266,7 @@ static void linux_sample(LinuxState& st, Sample& s) {
             if (vi.total_mib.has && !vi.used_privileged) {
                 SubUnit su;
                 su.owner = "GPU" + to_string(gidx);
-                su.name  = "VRAM used needs CAP_PERFMON - run: sudo xpu-top";
+                su.name  = "VRAM used needs CAP_PERFMON - run as root";
                 g.subs.push_back(su);
             }
         }
@@ -1673,7 +5276,10 @@ static void linux_sample(LinuxState& st, Sample& s) {
         if (!gc.hwmon.empty()) {
             Opt p;
             if (rd_opt_ll(gc.hwmon + "/power1_average", p, 1e-6)) { g.power_w = p; gotPower = true; }
-            else if (rd_opt_ll(gc.hwmon + "/power1_input", p, 1e-3)) { g.power_w = p; gotPower = true; }
+            // Both attributes are MICROwatts per the hwmon ABI - power1_input is
+            // not milliwatts, and treating it as such reported a 220 W card at
+            // 220000 W on any driver that implements _input but not _average.
+            else if (rd_opt_ll(gc.hwmon + "/power1_input", p, 1e-6)) { g.power_w = p; gotPower = true; }
             else {
                 long long uj;
                 if (rd_ll(gc.hwmon + "/energy1_input", uj)) {
@@ -1755,19 +5361,100 @@ static void linux_sample(LinuxState& st, Sample& s) {
             if (!g.temp_c.has) {
                 SubUnit su;
                 su.owner = "GPU" + to_string(gidx);
-                su.name  = "no dedicated temp sensor (integrated GPU; see the CPU package temp)";
+                su.name  = "no temp sensor (integrated GPU; see CPU temp)";
                 g.subs.push_back(su);
             }
             if (!g.power_w.has) {
                 SubUnit su;
                 su.owner = "GPU" + to_string(gidx);
                 su.name  = g_rapl_blocked
-                         ? "power: RAPL uncore domain needs root - run: sudo xpu-top"
-                         : "power: no RAPL uncore domain on this CPU (integrated GPU)";
+                         ? "power: RAPL uncore domain needs root"
+                         : "power: no RAPL uncore domain on this CPU";
                 g.subs.push_back(su);
             }
         }
 
+        s.devices.push_back(g);
+        gidx++;
+    }
+
+    // ---- NVIDIA, via NVML: GeForce / RTX / datacenter / DGX Spark / Jetson Thor ----
+    for (auto& ng : st.nvml.gpus) {
+        Device g;
+        nvml_fill_device(st.nvml, ng, g, gidx);
+        s.devices.push_back(g);
+        gidx++;
+    }
+
+    // ---- Jetson Orin: nvgpu on host1x, no NVML, no DRM ----
+    if (st.tegra.present) {
+        Device g;
+        g.index    = gidx;
+        g.type     = "GPU";
+        g.name     = st.tegra.name;
+        g.driver   = "nvgpu";
+        g.bus_id   = NA;
+        g.mem_kind = "Shared";              // Tegra shares the LPDDR pool with the CPU
+        {
+            long long permille;
+            // NVIDIA confirmed this node is 10 x percentage, not a percentage.
+            if (!st.tegra.load_path.empty() && rd_ll(st.tegra.load_path, permille)) {
+                double p = permille / 10.0;
+                g.util_pct.set(p < 0 ? 0 : (p > 100 ? 100 : p));
+            }
+        }
+        rd_opt_ll(st.tegra.devfreq + "/cur_freq", g.clock_cur_mhz, 1e-6);   // Hz -> MHz
+        rd_opt_ll(st.tegra.devfreq + "/max_freq", g.clock_max_mhz, 1e-6);
+        // Tegra has no VRAM: the GPU and the CPU share one LPDDR pool, so this
+        // row reports the same figures the CPU row does, from the same read.
+        {
+            Opt total, used;
+            system_mem_mib(total, used);
+            g.mem_total_mib = total;
+            g.mem_used_mib  = used;
+            SubUnit su;
+            su.owner = "GPU" + to_string(gidx);
+            su.name  = "unified memory: shared with the CPU";
+            g.subs.push_back(su);
+        }
+        {
+            string gov;
+            if (rd_str(st.tegra.devfreq + "/governor", gov) && !gov.empty()) {
+                SubUnit su;
+                su.owner = "GPU" + to_string(gidx);
+                su.name  = "devfreq governor: " + gov;
+                g.subs.push_back(su);
+            }
+        }
+        // GPU-rail power, when the carrier board has a monitor for it.
+        if (st.have_ina) {
+            vector<PowerRail> rails;
+            read_ina_rails(rails);
+            for (const auto& r : rails) {
+                RailDomain dom = rail_domain(r.label);
+                bool shared = dom == RAIL_OTHER && rail_mentions(r.label, "GPU");
+                if (dom != RAIL_GPU && !shared) continue;
+                SubUnit su;
+                su.owner   = "GPU" + to_string(gidx);
+                su.name    = "rail " + r.label + rail_note(r.label);
+                su.power_w = Opt(r.watts);
+                g.subs.push_back(su);
+                // First GPU-only rail wins; a rail shared with the CPU is shown
+                // but never claimed as the GPU's draw.
+                if (dom == RAIL_GPU && !g.power_w.has) g.power_w.set(r.watts);
+            }
+        }
+        // GPU-therm, if the platform names a zone that way.
+        for (auto& z : list_dir("/sys/class/thermal")) {
+            if (z.rfind("thermal_zone", 0) != 0) continue;
+            string type;
+            string zp = "/sys/class/thermal/" + z;
+            if (!rd_str(zp + "/type", type)) continue;
+            if (type.find("GPU") == string::npos && type.find("gpu") == string::npos) continue;
+            long long milli;
+            if (rd_ll(zp + "/temp", milli) && milli > -200000) g.temp_c.set(milli / 1000.0);
+            break;
+        }
         s.devices.push_back(g);
         gidx++;
     }
@@ -1888,6 +5575,12 @@ static void linux_sample(LinuxState& st, Sample& s) {
             Opt fr;
             if (!n.clock_cur_mhz.has && rd_opt_ll(nd.hwmon + "/freq1_input", fr, 1e-6)) n.clock_cur_mhz = fr;
         }
+        if (nd.driver == "amdxdna" && !n.util_pct.has) {
+            SubUnit su;
+            su.owner = "NPU" + to_string(nidx);
+            su.name  = "utilization: amdxdna sensors ioctl only, not sysfs";
+            n.subs.push_back(su);
+        }
         if (!n.power_w.has) {
             // Verified against drivers/accel/ivpu (v6.12..master): the driver
             // registers no hwmon and exposes no energy attribute, and RAPL has
@@ -1895,7 +5588,7 @@ static void linux_sample(LinuxState& st, Sample& s) {
             // package and psys do include the NPU but cannot be decomposed.
             SubUnit su;
             su.owner = "NPU" + to_string(nidx);
-            su.name  = "power: no NPU energy counter exists in ivpu or RAPL";
+            su.name  = "power: no NPU energy counter, in driver or RAPL";
             n.subs.push_back(su);
         }
         SubUnit su;
@@ -2201,6 +5894,8 @@ struct WinAdapter {
     double shared_mib    = 0;
     bool   is_npu        = false;
     LUID   raw_luid      = {};
+    UINT   vendor_id     = 0;
+    UINT   device_id     = 0;
 };
 
 struct WinState {
@@ -2217,6 +5912,7 @@ struct WinState {
     map<pair<int, int>, string> core_types;        // (group, cpu) -> "P" / "E" / "LP-E"
     D3dkmt       kmt;
     vector<WinAdapter> adapters;
+    NvmlState    nvml;             // NVIDIA sensors: watts, temperature, clocks
     set<string>  software_luids;   // WARP / Basic Render Driver - not an NPU
     string       npu_name;
     StackVersions versions;
@@ -2268,6 +5964,8 @@ static void win_enum_dxgi(WinState& st) {
                 a.luid          = luid_key(d.AdapterLuid);
                 a.raw_luid      = d.AdapterLuid;
                 a.bus_id        = sfmt("%04X:%04X", d.VendorId, d.DeviceId);
+                a.vendor_id     = d.VendorId;
+                a.device_id     = d.DeviceId;
                 a.dedicated_mib = (double)d.DedicatedVideoMemory / (1024.0 * 1024.0);
                 a.shared_mib    = (double)d.SharedSystemMemory   / (1024.0 * 1024.0);
 
@@ -2361,7 +6059,22 @@ static map<pair<int, int>, string> win_detect_core_types() {
         }
         off += e->Size;
     }
-    if (classes.size() < 2) return result;   // homogeneous CPU
+    if (classes.size() < 2) {
+        // EfficiencyClass is vendor-neutral but OEM firmware does not always
+        // populate it on AMD hybrid parts.  Fall back to the architectural
+        // source: CPUID leaf 0x80000026, the same thing Linux reads.
+        result.clear();
+        int ncpu = (int)effOf.size();
+        vector<string> amd = detect_core_types_amd(ncpu);
+        if (!amd.empty()) {
+            int i = 0;
+            for (auto& kv : effOf) {
+                if ((size_t)i < amd.size() && !amd[(size_t)i].empty()) result[kv.first] = amd[(size_t)i];
+                i++;
+            }
+        }
+        return result;
+    }
 
     // Rank descending: highest efficiency class = P.
     vector<int> ranked(classes.rbegin(), classes.rend());
@@ -2389,7 +6102,7 @@ static void win_init(WinState& st) {
     st.cpu_name = reg_sz(HKEY_LOCAL_MACHINE,
                          "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
                          "ProcessorNameString");
-    st.cpu_name = tidy_name(st.cpu_name);
+    st.cpu_name = tidy_cpu_name(st.cpu_name);
     if (st.cpu_name.empty()) st.cpu_name = "CPU";
 
     // GetSystemInfo only reports the current processor group (<= 64 CPUs);
@@ -2449,6 +6162,10 @@ static void win_init(WinState& st) {
     st.core_types = win_detect_core_types();
     st.kmt.init();
     win_enum_dxgi(st);
+    // NVML supplies everything WDDM has no interface for: watts, the power cap,
+    // die temperature, board clocks.  It is optional - absent on a machine with
+    // no NVIDIA driver, in which case those fields simply stay N/A.
+    nvml_init(st.nvml);
     st.npu_name = tidy_name(win_npu_name_from_registry());
 
     // ---- software stack inventory ----
@@ -2470,11 +6187,30 @@ static void win_init(WinState& st) {
                 if (rev) v.cpu_microcode = sfmt("0x%x", rev);
             }
         }
-        if (!st.adapters.empty()) {
-            v.gpu_driver      = st.adapters[0].driver_ver;
-            v.gpu_driver_date = st.adapters[0].driver_date;
-            v.gpu_driver_desc = st.adapters[0].name;
+        // Same rule as Linux: the header describes the discrete adapter when
+        // there is one.  DXGI enumeration order is not a ranking, and it
+        // commonly puts the iGPU first.  Dedicated video memory is the
+        // discriminator DXGI actually gives us; 1 GiB separates every real
+        // discrete card from every integrated one.
+        {
+            const WinAdapter* primary = nullptr;
+            for (const auto& a : st.adapters) {
+                if (!primary) primary = &a;
+                if (a.dedicated_mib > 1024.0) { primary = &a; break; }
+            }
+            if (primary) {
+                v.gpu_driver      = primary->driver_ver;
+                v.gpu_driver_date = primary->driver_date;
+                v.gpu_driver_desc = primary->name;
+                switch (primary->vendor_id) {
+                    case 0x8086: v.gpu_vendor = "intel";  break;
+                    case 0x1002: v.gpu_vendor = "amd";    break;
+                    case 0x10DE: v.gpu_vendor = "nvidia"; break;
+                    default: break;
+                }
+            }
         }
+        if (!st.nvml.gpus.empty()) v.gpu_vendor = "nvidia";
         {
             DevClassInfo npu = devclass_lookup(XPU_GUID_COMPUTE, 0, 0);
             v.npu_driver      = npu.version;
@@ -2483,6 +6219,8 @@ static void win_init(WinState& st) {
         v.level_zero = level_zero_loader_version();
         if (devclass_has_level_zero(XPU_GUID_DISPLAY)) v.level_zero_gpu = "present";
         if (devclass_has_level_zero(XPU_GUID_COMPUTE)) v.level_zero_npu = "present";
+        v.cuda = st.nvml.cuda_ver;
+        v.nvml = st.nvml.nvml_ver;
     }
 }
 
@@ -2578,15 +6316,7 @@ static void win_sample(WinState& st, Sample& s) {
             cpu.clock_max_mhz = cpu.clock_cur_mhz;   // turbo above the rated max
     }
 
-    {
-        MEMORYSTATUSEX m; m.dwLength = sizeof(m);
-        if (GlobalMemoryStatusEx(&m)) {
-            double tot = (double)m.ullTotalPhys / (1024.0 * 1024.0);
-            double av  = (double)m.ullAvailPhys / (1024.0 * 1024.0);
-            cpu.mem_total_mib.set(tot);
-            cpu.mem_used_mib.set(tot - av);
-        }
-    }
+    system_mem_mib(cpu.mem_total_mib, cpu.mem_used_mib);
 
     // temperature: ACPI thermal zones report Kelvin
     {
@@ -2713,13 +6443,20 @@ static void win_sample(WinState& st, Sample& s) {
                 if (ap.Power) {
                     SubUnit su;
                     su.owner = d.type + to_string(d.index);
-                    su.name  = sfmt("power %.1f%% of TDP (no watt counter on Windows)",
+                    su.name  = sfmt("power %.1f%% of TDP (Windows has no watt API)",
                                     ap.Power / 10.0);
                     d.subs.push_back(su);
                 }
             }
         });
     };
+
+    // The NVML<->DXGI pairing is recomputed every sample, so the claim flags
+    // have to be cleared every sample too; leaving them set made the NVIDIA
+    // sensors appear in the first frame and then vanish for the rest of the run.
+    for (auto& ng : st.nvml.gpus) ng.claimed = false;
+    int nvidiaAdapters = 0;
+    for (auto& a : st.adapters) if (a.vendor_id == 0x10DE) nvidiaAdapters++;
 
     int gidx = 0;
     for (auto& a : st.adapters) {
@@ -2738,6 +6475,45 @@ static void win_sample(WinState& st, Sample& s) {
         if (tot > 0) g.mem_total_mib.set(tot);
         fill_engine_device(g, a.luid, false, discrete);
         fill_kmt_perf(g, a.raw_luid);
+
+        // ---- NVIDIA: overlay the NVML sensors on top of the DXGI identity ----
+        // DXGI stays authoritative for the adapter name and LUID (it works with
+        // no NVIDIA software installed at all); NVML supplies the numbers WDDM
+        // has no interface for.
+        //
+        // Correlate on the PCI bus address first.  Two identical cards share a
+        // device ID, and DXGI's enumeration order is independent of NVML's, so
+        // matching on the device ID alone can attribute one card's watts and
+        // temperature to the other - plausible numbers on the wrong GPU.
+        if (a.vendor_id == 0x10DE && st.nvml.lib.ok) {
+            NvGpu* match = nullptr;
+            // A real address is "0000:01:00.0"; the DXGI fallback is "10DE:2684",
+            // which has a colon but no function suffix.
+            if (a.bus_id.find('.') != string::npos)
+                for (auto& ng : st.nvml.gpus) {
+                    if (ng.claimed || ng.bus_id.empty()) continue;
+                    if (lower_ascii(ng.bus_id) == lower_ascii(a.bus_id)) { match = &ng; break; }
+                }
+            if (!match)
+                for (auto& ng : st.nvml.gpus) {
+                    if (ng.claimed) continue;
+                    if ((ng.pci_dev_id >> 16) == a.device_id) { match = &ng; break; }
+                }
+            // One NVIDIA adapter and one NVML device can only be the same GPU,
+            // so accept that pairing even if neither key lined up.  With more
+            // than one of either, an unmatched adapter stays unmatched.
+            if (!match && nvidiaAdapters == 1 && st.nvml.gpus.size() == 1 &&
+                !st.nvml.gpus[0].claimed)
+                match = &st.nvml.gpus[0];
+            if (match) {
+                match->claimed = true;
+                nvml_fill_device(st.nvml, *match, g, gidx, /*overlay=*/true);
+                g.driver = "wddm / nvidia";
+                if (!st.nvml.driver_ver.empty() && g.driver_ver.empty())
+                    g.driver_ver = st.nvml.driver_ver;
+            }
+        }
+
         s.devices.push_back(g);
         gidx++;
     }
@@ -2816,11 +6592,55 @@ static string util_bar(const Opt& u, int inner = 18) {
 
 // ---- frame geometry --------------------------------------------------------
 // Three columns separated by '|'.  Total line width = 1 + C1 + 1 + C2 + 1 + C3 + 1.
-static const int C1 = 45;                        // Idx + Name + Type
-static const int C2 = 23;                        // clocks / utilization bar
-static const int C3 = 23;                        // memory / util% + driver
-static const int W  = C1 + C2 + C3 + 2;          // inner width of a full-width line (93)
-static const int NAME_W = C1 - 11;               // 34 chars available for the device name
+//
+// The frame is 95 columns by default - the width every sample in docs/ was
+// captured at, and the width a redirected file or a pipe always gets, so saved
+// output stays diffable.  On a terminal wider than that, the surplus goes to
+// the Name column and nothing else, because the name is the only field that
+// ever needs more room.  Widen the window and a long name stops being elided;
+// narrow it and the frame returns to 95.  Re-measured every frame, so a live
+// resize takes effect on the next refresh.
+static const int C1_MIN   = 45;                  // Idx + Name + Type
+static const int C2       = 23;                  // clocks / utilization bar
+static const int C3       = 23;                  // memory / util% + driver
+static const int W_MIN    = C1_MIN + C2 + C3 + 2;   // 93 inner, 95 with the borders
+static const int NAME_EXTRA_MAX = 60;            // past this a wide name is just hard to scan
+
+static int C1     = C1_MIN;
+static int W      = W_MIN;
+static int NAME_W = C1_MIN - 11;                 // chars available for the device name
+static int UNIT_W = W_MIN - 43;                  // sub-unit table's Unit column
+
+// Terminal width in columns, or 0 when the output is not a terminal (a file, a
+// pipe) or the size is unknown.
+static int term_cols(FILE* o) {
+#if IS_WINDOWS
+    HANDLE h = (HANDLE)_get_osfhandle(_fileno(o));
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    if (!GetConsoleScreenBufferInfo(h, &csbi)) return 0;
+    int cols = csbi.srWindow.Right - csbi.srWindow.Left + 1;
+    return cols > 0 ? cols : 0;
+#else
+    if (!isatty(fileno(o))) return 0;
+    struct winsize ws;
+    if (ioctl(fileno(o), TIOCGWINSZ, &ws) != 0) return 0;
+    return (int)ws.ws_col;
+#endif
+}
+
+static int g_force_width = 0;     // --width, 0 = follow the terminal
+
+static void update_geometry(FILE* o) {
+    int cols = g_force_width > 0 ? g_force_width : term_cols(o);
+    int extra = 0;
+    // cols is the whole line including the two '|' borders.
+    if (cols > W_MIN + 2) extra = min(cols - (W_MIN + 2), NAME_EXTRA_MAX);
+    C1     = C1_MIN + extra;
+    W      = C1 + C2 + C3 + 2;
+    NAME_W = C1 - 11;
+    UNIT_W = W - 43;    // 43 = 1 lead + 9 Device + 8 Util + 12 Clock + 12 Power + 1 trail
+}
 
 static void hr_plain(FILE* o, char fill = '-') {
     char edge = (fill == '=') ? '|' : '+';
@@ -2846,21 +6666,20 @@ static void line3(FILE* o, const string& a, const string& b, const string& c) {
     fprintf(o, "|%s|%s|%s|\n", padTo(a, C1).c_str(), padTo(b, C2).c_str(), padTo(c, C3).c_str());
 }
 
-// A name longer than the Name column is never cut off: it is printed in full on
-// its own full-width line (wrapped if it is longer than the whole frame).
-static void emit_full_name(FILE* o, const Device& d) {
-    if ((int)d.name.size() <= NAME_W) return;
-    string prefix = sfmt("  %s %d name: ", d.type.c_str(), d.index);
-    string rest   = d.name;
-    size_t room   = (size_t)W - prefix.size() - 1;
-    while (!rest.empty()) {
-        line1(o, prefix + rest.substr(0, room));
-        rest = (rest.size() > room) ? rest.substr(room) : string();
-        prefix = string(prefix.size(), ' ');
-    }
+// Fit a device name into the Name column.
+//
+// The overflow is cut from the END and marked with "...", which is what a name
+// that is too long looks like everywhere else.  The Name column takes every
+// column the terminal has past 95, so widening the window is what reveals the
+// rest - there is no second copy of the name printed above the row.
+static string fit_name(const string& name, size_t w) {
+    if (name.size() <= w) return name;
+    if (w <= 3) return name.substr(0, w);
+    return name.substr(0, w - 3) + "...";
 }
 
 static void render_table(FILE* o, const Sample& s, bool show_subs, VersionsMode versions_mode) {
+    update_geometry(o);
     const StackVersions& v = s.versions;
     auto val = [](const string& x) { return x.empty() ? string(NA) : x; };
 
@@ -2872,17 +6691,50 @@ static void render_table(FILE* o, const Sample& s, bool show_subs, VersionsMode 
     hr_plain(o, '-');
     if (versions_mode == VersionsMode::Off) {
         line1(o, " " + padTo(sfmt("%s %s", XPU_TOP_NAME, XPU_TOP_VERSION), 30)
-                + padL(XPU_TOP_COPYRIGHT, 61) + " ");
+                + padL(XPU_TOP_COPYRIGHT, (size_t)(W - 32)) + " ");
     } else {
-        line1(o, " " + padTo(sfmt("%s %s", XPU_TOP_NAME, XPU_TOP_VERSION), 22)
-                + padTo("Devices : " + to_string(s.devices.size()), 30)
-                + padL("Level Zero : " + val(v.level_zero), 39) + " ");
-        // "Linux / Ubuntu 25.10 / kernel 6.17.0-41-generic"
-        // "Windows / Windows 11 Pro / build 26100"
-        string osline = s.platform;
-        if (!v.os.empty())     osline += " / " + v.os;
-        if (!v.kernel.empty()) osline += " / " + v.kernel;
-        line1(o, " " + padTo(osline, 55) + padL(XPU_TOP_COPYRIGHT, 36) + " ");
+        // Two lines, five slots:
+        //
+        //   XPU-TOP 0.6.0        Linux - nvidia 580.95.05             CUDA 13.3
+        //   5 devices / Ubuntu 24.04.3 LTS - kernel 6.14.0-32   Copyright 2026 ...
+        //
+        // Line 1 is what the tool is and what it is talking to: our version, the
+        // platform and its GPU driver, and the compute runtime.  Line 2 is what
+        // it found and what it is running on.
+        string ident = sfmt("%s %s", XPU_TOP_NAME, XPU_TOP_VERSION);
+
+        string driverline = s.platform;
+        if (!v.gpu_driver.empty()) driverline += " - " + v.gpu_driver;
+
+        // Each vendor has its own compute runtime, and only one of them is
+        // meaningful on any given box: CUDA on NVIDIA, ROCm on AMD, Level Zero
+        // on Intel.  The VENDOR chooses the label; the version only fills in the
+        // value.  Selecting by "whichever version string is non-empty" would
+        // label an NVIDIA workstation that happens to have a rocm-core package
+        // installed as "ROCm", right beside a driver field reading "nvidia".
+        // A vendor's own runtime reading N/A is real information: it means the
+        // SDK is not installed, the normal state of a consumer Ryzen.
+        string runtime;
+        if      (v.gpu_vendor == "nvidia") runtime = "CUDA "       + val(v.cuda);
+        else if (v.gpu_vendor == "amd")    runtime = "ROCm "       + val(v.rocm);
+        else if (v.gpu_vendor == "intel")  runtime = "Level Zero " + val(v.level_zero);
+        else if (!v.cuda.empty())          runtime = "CUDA "       + v.cuda;
+        else if (!v.rocm.empty())          runtime = "ROCm "       + v.rocm;
+        else                               runtime = "Level Zero " + val(v.level_zero);
+
+        // "5 devices / Ubuntu 25.10 - kernel 6.17.0-41-generic"
+        // "3 devices / Windows 11 Pro - build 26100"
+        const size_t nd = s.devices.size();
+        string found = to_string(nd) + (nd == 1 ? " device" : " devices");
+        if (!v.os.empty())     found += " / " + v.os;
+        if (!v.kernel.empty()) found += " - " + v.kernel;
+
+        // Fixed left and right slots; the surplus from a widened frame goes to
+        // the middle one, which holds the longest-running string.
+        const size_t L = 26, R = 26;
+        line1(o, " " + padTo(ident, L) + padTo(driverline, (size_t)W - 2 - L - R)
+                + padL(runtime, R) + " ");
+        line1(o, " " + padTo(found, (size_t)W - 2 - 28) + padL(XPU_TOP_COPYRIGHT, 28) + " ");
     }
 
     // ------- optional full stack inventory (-d) -------------------------------
@@ -2890,7 +6742,11 @@ static void render_table(FILE* o, const Sample& s, bool show_subs, VersionsMode 
         hr_plain(o, '-');
         if (v.any_gpu()) {
             string l = " " + padTo("GPU Driver: " + val(v.gpu_driver), 40);
-            if (!v.gpu_driver_desc.empty()) l += padTo("(" + v.gpu_driver_desc + ")", 30);
+            // No cap: a Windows adapter name like "NVIDIA GeForce RTX 4090 Laptop
+            // GPU" is 34 characters and a 30-column pad cut it mid-word, leaving
+            // an unclosed parenthesis.  The line is ~71 columns in a frame of at
+            // least 93, so there is room.
+            if (!v.gpu_driver_desc.empty()) l += "(" + v.gpu_driver_desc + ") ";
             if (!v.gpu_driver_date.empty()) l += "date " + v.gpu_driver_date;
             line1(o, l);
             if (!v.gpu_firmware.empty()) line1(o, "   GPU Firmware: " + v.gpu_firmware);
@@ -2905,18 +6761,22 @@ static void render_table(FILE* o, const Sample& s, bool show_subs, VersionsMode 
             line1(o, " " + padTo("Level Zero: loader " + val(v.level_zero), 36)
                     + padTo("GPU " + val(v.level_zero_gpu), 28)
                     + "NPU " + val(v.level_zero_npu));
+        if (!v.cuda.empty() || !v.nvml.empty())
+            line1(o, " " + padTo("CUDA Driver: " + val(v.cuda), 36)
+                    + "NVML " + val(v.nvml));
+        if (!v.rocm.empty()) line1(o, " ROCm: " + v.rocm);
         if (!v.cpu_microcode.empty()) line1(o, " CPU Microcode: " + v.cpu_microcode);
         if (!v.wddm.empty())          line1(o, " WDDM: " + v.wddm);
     }
     hr_cols(o, '-');
     // Header cells use the same field widths as the data rows below, so every
     // label sits directly above the value it describes.
-    line3(o, padTo(" Idx", 6) + padTo("Name", 35) + padTo("Type", 4),
+    line3(o, padTo(" Idx", 6) + padTo("Name", (size_t)NAME_W + 1) + padTo("Type", 4),
              padL("Clk Cur", 7) + " / " + padL("Clk Max", 8) + " MHz ",
              padL("Mem Use", 7) + " / " + padL("Mem Tot", 8) + " MiB ");
     line3(o, padL("Temp", 10) + "     " + padL("Power:Use", 12) + " / " + padL("Cap", 12) + "   ",
              "      Utilization      ",
-             padL("Util%", 7) + "   " + padTo("Driver", 12) + " ");
+             padL("Util%", 5) + "  " + padTo("Driver", 15) + " ");
     hr_cols(o, '=');
 
     if (s.devices.empty()) {
@@ -2924,10 +6784,9 @@ static void render_table(FILE* o, const Sample& s, bool show_subs, VersionsMode 
     }
 
     for (const auto& d : s.devices) {
-        emit_full_name(o, d);
-
         // row 1
-        string c1 = sfmt("%4d  ", d.index) + padTo(d.name, NAME_W) + " " + padTo(d.type, 4);
+        string c1 = sfmt("%4d  ", d.index) + padTo(fit_name(d.name, NAME_W), NAME_W)
+                  + " " + padTo(d.type, 4);
         string c2 = padL(fnum(d.clock_cur_mhz, "%.0f"), 7) + " / "
                   + padL(fnum(d.clock_max_mhz, "%.0f"), 8) + " MHz ";
         string c3 = padL(fnum(d.mem_used_mib, "%.0f"), 7) + " / "
@@ -2941,7 +6800,7 @@ static void render_table(FILE* o, const Sample& s, bool show_subs, VersionsMode 
         string r1    = "  " + padL(temp, 8) + "     " + padL(pw, 12) + " / " + padL(cap, 12) + "   ";
         string bar   = " " + util_bar(d.util_pct, 19) + " ";
         string utils = d.util_pct.has ? sfmt("%.0f%%", d.util_pct.v) : string(NA);
-        string r3    = padL(utils, 7) + "   " + padTo(d.driver, 12) + " ";
+        string r3    = padL(utils, 5) + "  " + padTo(d.driver, 15) + " ";
 
         if (g_color && d.util_pct.has) {
             fprintf(o, "|%s|%s%s%s|%s|\n",
@@ -2990,6 +6849,8 @@ static void render_table(FILE* o, const Sample& s, bool show_subs, VersionsMode 
         if (d.core_classes.empty()) groups.push_back("");
         else for (const auto& cc : d.core_classes) groups.push_back(cc.key);
 
+        // Each entry is "%3d:%4s " = 9 columns; the class label takes 11.
+        const int per_row = max(4, (W - 11) / 9);
         for (const auto& gkey : groups) {
             string label = " ";
             for (const auto& cc : d.core_classes) if (cc.key == gkey) label = " " + padTo(cc.label, 10);
@@ -3001,7 +6862,7 @@ static void render_table(FILE* o, const Sample& s, bool show_subs, VersionsMode 
                 row += sfmt("%3d:%s ", (int)i,
                             padL(cores[i]->util_pct.has ? sfmt("%.0f", cores[i]->util_pct.v)
                                                         : string(NA), 4).c_str());
-                if (++n % 9 == 0) { line1(o, row); row = cont; }
+                if (++n % per_row == 0) { line1(o, row); row = cont; }
             }
             if (trim(row).size()) line1(o, row);
         }
@@ -3021,15 +6882,15 @@ static void render_table(FILE* o, const Sample& s, bool show_subs, VersionsMode 
 
     hr_plain(o, '-');
     line1(o, " Sub-units (engines / power domains)");
-    line1(o, " " + padTo("Device", 9) + padTo("Unit", 42) + padL("Util%", 10)
-             + padL("Clock", 15) + padL("Power", 15));
+    line1(o, " " + padTo("Device", 9) + padTo("Unit", (size_t)UNIT_W) + padL("Util%", 8)
+             + padL("Clock", 12) + padL("Power", 12));
     hr_plain(o, '=');
     for (auto& r : rows) {
         const SubUnit* su = r.second;
-        string line = " " + padTo(r.first, 9) + padTo(su->name, 42)
-                    + padL(su->util_pct.has  ? sfmt("%.1f", su->util_pct.v)  : string(NA), 10)
-                    + padL(su->clock_mhz.has ? sfmt("%.0f MHz", su->clock_mhz.v) : string(NA), 15)
-                    + padL(su->power_w.has   ? sfmt("%.2f W", su->power_w.v)  : string(NA), 15);
+        string line = " " + padTo(r.first, 9) + padTo(su->name, (size_t)UNIT_W)
+                    + padL(su->util_pct.has  ? sfmt("%.1f", su->util_pct.v)  : string(NA), 8)
+                    + padL(su->clock_mhz.has ? sfmt("%.0f MHz", su->clock_mhz.v) : string(NA), 12)
+                    + padL(su->power_w.has   ? sfmt("%.2f W", su->power_w.v)  : string(NA), 12);
         line1(o, line);
     }
     hr_plain(o, '-');
@@ -3102,7 +6963,10 @@ static string versions_json(const StackVersions& v) {
          + "," + f("level_zero_loader", v.level_zero)
          + "," + f("level_zero_gpu", v.level_zero_gpu)
          + "," + f("level_zero_npu", v.level_zero_npu)
-         + "," + f("wddm", v.wddm) + "}";
+         + "," + f("wddm", v.wddm)
+         + "," + f("cuda", v.cuda)
+         + "," + f("nvml", v.nvml)
+         + "," + f("rocm", v.rocm) + "}";
 }
 
 static string core_classes_json(const Device& d) {
@@ -3180,7 +7044,7 @@ static void render_json(FILE* o, const Sample& s, bool pretty) {
 // ============================================================================
 static void print_help(FILE* o) {
     fprintf(o,
-"%s %s - unified CPU / GPU / NPU monitor for Intel platforms\n"
+"%s %s - unified CPU / GPU / NPU monitor for Intel, AMD and NVIDIA\n"
 "%s\n"
 "\n"
 "USAGE\n"
@@ -3188,8 +7052,10 @@ static void print_help(FILE* o) {
 "\n"
 "OPTIONS\n"
 "  -i, --interval SEC     Sampling interval in seconds (default: 1.0, min: 0.1)\n"
-"  -n, --count N          Take N samples, then exit (default: run until Ctrl+C)\n"
-"      --once             Shorthand for --count 1\n"
+"  -l, --loop             Refresh continuously until Ctrl+C (default: one\n"
+"                         snapshot, then exit)\n"
+"  -n, --count N          Take N samples, then exit.  0 = run until Ctrl+C\n"
+"      --once             Shorthand for --count 1 (the default)\n"
 "  -f, --format FMT       Output format: table (default) | csv | json\n"
 "  -o, --output FILE      Write output to FILE instead of stdout (append mode)\n"
 "      --no-header        CSV: suppress the header line\n"
@@ -3201,11 +7067,25 @@ static void print_help(FILE* o) {
 "      --pretty           json: pretty-print instead of one object per line\n"
 "      --color            Colorize the utilization bars in table mode\n"
 "      --no-clear         table: do not clear the screen between samples\n"
+"  -w, --width COLS       table: force the frame width instead of following the\n"
+"                         terminal (min 95).  A redirected file or a pipe always\n"
+"                         gets 95 so saved output stays diffable.\n"
 "  -L, --list             List detected devices once and exit\n"
 "  -h, --help             Show this help and exit\n"
 "  -V, --version          Show version and exit\n"
 "\n"
 "DRIVER / FIRMWARE VERSIONS  (shown in the table header, --no-versions hides it)\n"
+"  The header is two lines: what the tool is and what it is talking to, then\n"
+"  what it found and what it is running on.\n"
+"    XPU-TOP 0.6.0        Linux - nvidia 580.95.05                    CUDA 13.0\n"
+"    3 devices / Ubuntu 24.04.3 LTS - kernel 6.14.0-32   Copyright 2026 Circulus Inc\n"
+"  The right-hand slot names the compute runtime that belongs to THIS machine's\n"
+"  GPU - CUDA on NVIDIA, ROCm on AMD, Level Zero on Intel - so only the one that\n"
+"  can be meaningful is shown.\n"
+"  On a machine with both an integrated and a discrete GPU the header describes\n"
+"  the DISCRETE one - its driver version and its compute runtime.  It is the card\n"
+"  doing the work, and enumeration order is not a ranking: on an Intel-iGPU plus\n"
+"  Radeon laptop, card0 is the iGPU.  Every GPU still gets its own row below.\n"
 "  Linux   OS name        /etc/os-release PRETTY_NAME\n"
 "          CPU microcode  /sys/devices/system/cpu/cpu0/microcode/version\n"
 "          GPU driver     DRM_IOCTL_VERSION on /dev/dri/renderD* -> \"xe 1.1.0\"\n"
@@ -3214,6 +7094,7 @@ static void print_help(FILE* o) {
 "          GPU firmware   debugfs gt*/uc/guc_info + huc_info  (needs root)\n"
 "          NPU driver     /sys/module/intel_vpu/version\n"
 "          NPU firmware   debugfs accel/<BDF>/fw_version      (needs root)\n"
+"          ROCm           /opt/rocm/.info/version  (AMD compute runtime)\n"
 "          Level Zero     soname of libze_loader.so.1, libze_intel_gpu.so.1 and\n"
 "                         libze_intel_npu.so.1 (libze_intel_vpu.so.1 before 1.16)\n"
 "  Windows GPU driver     D3DKMT KMTQAITYPE_UMD_DRIVER_VERSION, then DXGI\n"
@@ -3224,6 +7105,99 @@ static void print_help(FILE* o) {
 "                         from the LevelZeroDriverPath value\n"
 "          WDDM           D3DKMT KMTQAITYPE_DRIVERVERSION\n"
 "          CPU microcode  HKLM CentralProcessor\\0 \"Update Revision\"\n"
+"\n"
+"AMD SUPPORT (Ryzen, Radeon, Ryzen AI)\n"
+"  Ryzen CPU    util /proc/stat; clock cpufreq (cpuinfo_avg_freq preferred, as\n"
+"               amd-pstate makes scaling_cur_freq report the nominal clock on an\n"
+"               idle core); temperature k10temp, preferring the Tdie label over\n"
+"               Tctl; power RAPL package-0 (the powercap control type is still\n"
+"               named intel-rapl on AMD) or the perf power/energy-pkg event.\n"
+"               AMD RAPL publishes no power limit, so the cap shows N/A.\n"
+"  Zen 5 / 5c   CPUID leaf 0x80000026, EAX bit 30 then EBX[31:28] read with the\n"
+"               thread pinned to each core - the same source the kernel uses.\n"
+"               Linux exposes it only through root-only debugfs.  Dense Zen*c\n"
+"               cores are grouped under the E-core label.\n"
+"  Radeon       util gpu_busy_percent and mem_busy_percent; pcie_bw for link\n"
+"               throughput; memory mem_info_vram_* (mem_info_gtt_* on\n"
+"               an APU, where the VRAM figure is only a BIOS carveout); clock\n"
+"               hwmon freq1_input with the peak from pp_dpm_sclk; power hwmon\n"
+"               power1_average and power1_cap; temperature by hwmon temp*_label\n"
+"               (edge / junction / mem); fan1_input.  All world-readable - no\n"
+"               root needed.  A suspended card returns EPERM, reported as N/A.\n"
+"  ROCm         the AMD counterpart to CUDA and Level Zero, read from a FILE and\n"
+"               never a dlopen: /opt/rocm/.info/version (rocm-core, mode 0644),\n"
+"               then $ROCM_PATH, then /opt/rocm-*/, then librocm-core.so.1.0.N\n"
+"               for distro-native packages that ship no .info directory.\n"
+"               hipRuntimeGetVersion() is deliberately NOT used: every HIP entry\n"
+"               point runs HIP_INIT, which brings up the whole runtime, opens\n"
+"               /dev/kfd and every render node, and wakes a suspended dGPU.\n"
+"               Asking for a version string must not do that.  Note also that\n"
+"               the ROCm release (6.4.1) is not the HIP version (60441134),\n"
+"               whose patch field is a build date stamp; only the release is\n"
+"               shown.  No ROCm installed - the normal state of a consumer\n"
+"               Ryzen - reports N/A, which is real information, not a gap.\n"
+"  CPU names    /proc/cpuinfo gives AMD parts two suffixes Intel does not:\n"
+"               \"AMD Ryzen 7 7840U w/ Radeon 780M Graphics\" names the iGPU, and\n"
+"               \"AMD Ryzen 9 9950X 16-Core Processor\" the core count.  Both are\n"
+"               already shown elsewhere in the table - the iGPU has its own GPU\n"
+"               row, and the core grid states the processor count exactly - and\n"
+"               both push the name past the name column, which then repeats it\n"
+"               on a wrapped line above.  Both are dropped, so an AMD name reads\n"
+"               like an Intel one and fits on a single row - a Threadripper PRO\n"
+"               7995WX included.\n"
+"  Long names   The frame follows the terminal: the Name column takes whatever\n"
+"               width is available past 95 columns, so widening the window is\n"
+"               what reveals a long name.  Anything that still does not fit is\n"
+"               cut at the end and marked \"...\".\n"
+"  Ryzen AI NPU amdxdna appears under /sys/class/accel like Intel's NPU and\n"
+"               reports its name and firmware, but utilization is only available\n"
+"               through the sensors ioctl, which xpu-top does not yet implement.\n"
+"\n"
+"NVIDIA SUPPORT (GeForce, RTX PRO, datacenter, DGX Spark, Jetson)\n"
+"  Interface    NVML, resolved at run time with dlopen(\"libnvidia-ml.so.1\") or\n"
+"               LoadLibrary(\"nvml.dll\").  xpu-top never links against it, so the\n"
+"               same binary runs unchanged on a machine with no NVIDIA driver.\n"
+"               The unsuffixed libnvidia-ml.so is deliberately NOT tried: on a\n"
+"               CUDA-toolkit machine that name resolves to a stub.\n"
+"  Metrics      util GetUtilizationRates; memory GetMemoryInfo_v2; temperature\n"
+"               GetTemperatureV (GetTemperature is deprecated as of NVML 13);\n"
+"               power GetPowerUsage with GetEnforcedPowerLimit as the cap - the\n"
+"               same figure nvidia-smi prints after the slash; clocks\n"
+"               GetClockInfo(SM/MEM); fan GetFanSpeed.  All unprivileged.\n"
+"  Windows      DXGI stays authoritative for adapter identity and PDH for the\n"
+"               per-engine breakdown; NVML supplies watts, the cap, die\n"
+"               temperature and board clocks, which WDDM has no interface for.\n"
+"               The two are paired by PCI bus address, not device ID, so two\n"
+"               identical cards cannot swap readings.\n"
+"  Unified      On an ARM SOC part - DGX Spark (GB10), Jetson Thor, Jetson Orin\n"
+"  memory       - the GPU is integrated and shares ONE memory pool with the CPU.\n"
+"               There is no framebuffer, which is why NVML answers\n"
+"               NVML_ERROR_NOT_SUPPORTED to the memory query and why nvidia-smi\n"
+"               itself prints \"Memory-Usage: Not Supported\" there.  That pool is\n"
+"               the GPU's memory, so the GPU row reports exactly what the CPU row\n"
+"               reports, read the same way (MemTotal, and MemTotal-MemAvailable\n"
+"               for used).  The two rows showing the same figure is the correct\n"
+"               answer, not a bug.\n"
+"               Thor runs the open-RM driver on PCI and takes the NVML path like\n"
+"               a desktop card; Orin has no NVML and takes the sysfs path below.\n"
+"  Grace CPU    power is NOT available on GB10: NVIDIA has stated there is no\n"
+"               method to monitor CPU power and no plan to expose the rails, so\n"
+"               the field is N/A.  Server Grace (GH200/GB200) does have an ACPI\n"
+"               power meter, read from hwmon power1_average (microwatts, not an\n"
+"               energy counter), selected by power1_oem_info and summed across\n"
+"               sockets.  A meter labelled \"Module\" is rejected - on GH200 it\n"
+"               includes the GPU.\n"
+"  Jetson Orin  has no NVML at all (NVIDIA: \"NVML is not supported on Jetson\"),\n"
+"               and its GPU is nvgpu on host1x, not a DRM driver - the DRM card\n"
+"               node is the Tegra display controller and is excluded.  Read from\n"
+"               sysfs instead: devfreq cur/max_freq in Hz, load in PER-MILLE\n"
+"               (the node is 10 x percentage), thermal zones in millidegrees,\n"
+"               and INA3221 rails, which expose no power attribute at all - the\n"
+"               watts are in<c>_input(mV) x curr<c>_input(mA).  An INA238 does\n"
+"               have power1_input, in microwatts.  A rail whose label names both\n"
+"               the CPU and the GPU (VDD_CPU_GPU_CV on Orin Nano/NX) is shown\n"
+"               but never claimed as either device's power.  A VIN / VDD_IN /\n"
+"               POM_5V_IN rail is the board total and replaces the sum.\n"
 "\n"
 "HYBRID CPUs (Alder Lake and newer)\n"
 "  P-cores, E-cores and the Low-Power E-core island are detected and reported\n"
@@ -3236,6 +7210,14 @@ static void print_help(FILE* o) {
 "           P, lowest is LP-E when three classes are reported.\n"
 "  A non-hybrid CPU reports no core classes and every p_/e_/lpe_ column is N/A.\n"
 "\n"
+"TABLE WIDTH\n"
+"  The frame is 95 columns by default and grows with the terminal, up to 155.\n"
+"  Every extra column goes to the Name field, which is the only one that ever\n"
+"  needs more room, so widening the window reveals names the narrow frame cut\n"
+"  with \"...\".  A live resize takes effect on the next refresh.  Output that is NOT a\n"
+"  terminal - a pipe, or -o FILE - is always 95 columns, so saved runs stay\n"
+"  comparable and diffable.  -w COLS overrides all of this.\n"
+"\n"
 "OUTPUT FORMATS\n"
 "  table   nvidia-smi style live view (default when stdout is a terminal)\n"
 "  csv     one line per device per sample, streamed and flushed immediately\n"
@@ -3245,15 +7227,14 @@ static void print_help(FILE* o) {
 "  %s\n"
 "\n"
 "EXAMPLES\n"
-"  xpu-top                          Live table, 1 second refresh\n"
-"  xpu-top -i 2                     Live table, 2 second refresh\n"
-"  xpu-top --once                   Print one table and exit\n"
-"  xpu-top -f csv -i 1 > log.csv    Stream CSV to a file\n"
-"  xpu-top -f csv -o log.csv        Same, using the built-in writer\n"
+"  xpu-top                          One snapshot, then exit\n"
+"  xpu-top -l                       Live table, refreshed every second\n"
+"  xpu-top -l -i 2                  Live table, 2 second refresh\n"
+"  xpu-top -f csv -l -o log.csv     Stream CSV to a file until Ctrl+C\n"
 "  xpu-top -f json -n 60 -i 1       60 JSON samples, one per second\n"
-"  xpu-top -f json --pretty --once  One pretty-printed JSON snapshot\n"
+"  xpu-top -f json --pretty         One pretty-printed JSON snapshot\n"
 "  xpu-top --no-subunits            Table without the per-core grid\n"
-"  xpu-top -f csv | your_tool       Pipe the live stream into another program\n"
+"  xpu-top -f csv -l | your_tool    Pipe the live stream into another program\n"
 "\n"
 "METRIC AVAILABILITY\n"
 "  Every metric uses the same schema on both operating systems.  A value the\n"
@@ -3281,6 +7262,10 @@ static void print_help(FILE* o) {
 "  NPU clock max        ivpu GET_PARAM CORE_CLOCK_RATE N/A\n"
 "  NPU power            ivpu hwmon if present         N/A\n"
 "\n"
+"  NVIDIA GPUs are read through NVML on both operating systems, so util, memory,\n"
+"  clocks, temperature, watts and the power cap are all available on Linux AND\n"
+"  Windows - the one place where Windows is not missing the watt columns.\n"
+"\n"
 "NOTES\n"
 "  * Linux power: watts come from the RAPL energy counter, which has been\n"
 "    root-only since CVE-2020-8694.  Without root the power column is N/A while\n"
@@ -3293,6 +7278,26 @@ static void print_help(FILE* o) {
 "    package-* domains are summed for the CPU; the \"uncore\" sub-domain is the\n"
 "    integrated GPU's share and is shown on the GPU row.  Where both the MSR\n"
 "    and MMIO backends export the same domain, only one is counted.\n"
+"  * Device names: an NVIDIA GPU is named by NVML and a Windows adapter by DXGI;\n"
+"    those are authoritative and no table overrides them.  For everything else\n"
+"    xpu-top carries about 2,200 compiled-in Intel, AMD and NVIDIA graphics\n"
+"    device IDs, generated from upstream pci.ids, so that untested hardware\n"
+"    still gets a real name.  Resolution order is: the installed\n"
+"    /usr/share/hwdata/pci.ids when it returns something model-specific, then\n"
+"    the built-in table, then a short curated list for the rows upstream still\n"
+"    records as a bare \"Intel Graphics\", then \"Vendor Graphics [8086:xxxx]\".\n"
+"    The built-in table matters because the shipped pci.ids is routinely a year\n"
+"    behind - a March 2025 copy has no entry at all for an Arc Pro B70, an\n"
+"    R9700, an RTX 5090, a GB10 or a Jetson Thor.\n"
+"    CPU names need no table: they come from /proc/cpuinfo or the registry.\n"
+"  * Linux per-engine GPU busy: i915 and xe each register a perf PMU that\n"
+"    counts busy nanoseconds per engine (rcs0, vcs0, vecs0, bcs0 ...) - the\n"
+"    same source intel_gpu_top uses.  xpu-top discovers the PMU and its events\n"
+"    at runtime and uses only those whose .unit is \"ns\", so an unfamiliar\n"
+"    counter is skipped rather than misread.  Needs CAP_PERFMON or\n"
+"    kernel.perf_event_paranoid <= 0; without it the aggregate GT figure from\n"
+"    idle residency is still shown.  amdgpu has no engine PMU; its\n"
+"    gpu_busy_percent and mem_busy_percent cover the same ground.\n"
 "  * Linux VRAM: mainline exposes NO sysfs path for Intel VRAM, so xpu-top uses\n"
 "    DRM_IOCTL_XE_DEVICE_QUERY / DRM_IOCTL_I915_QUERY on the render node.  The\n"
 "    total needs no privileges; \"used\" is gated on CAP_PERFMON in both drivers,\n"
@@ -3332,7 +7337,8 @@ static void print_help(FILE* o) {
 "    unless the program runs from an elevated command prompt.\n"
 "  * Windows: the NPU is a compute-only (MCDM) device.  It is identified by the\n"
 "    LUID that appears in GPU Engine counters but belongs to no DXGI adapter.\n"
-"  * The first sample of a run needs one full interval to compute deltas.\n"
+"  * Deltas need two readings, so a snapshot samples, waits one interval and\n"
+"    samples again before it prints.  -i shortens that wait.\n"
 "\n"
 "%s\n"
 "\n", XPU_TOP_NAME, XPU_TOP_VERSION, XPU_TOP_COPYRIGHT, CSV_HEADER, XPU_TOP_COPYRIGHT);
@@ -3342,7 +7348,11 @@ enum class Fmt { Table, Csv, Json };
 
 struct Config {
     double interval    = 1.0;
-    long   count       = -1;         // -1 = unlimited
+    // One snapshot and exit is the default: that is what a user running the
+    // command for the first time almost always wants, and it makes xpu-top
+    // behave like every other *-smi tool rather than like top.  -l/--loop asks
+    // for the live view.
+    long   count       = 1;          // 0 = unlimited
     Fmt    format      = Fmt::Table;
     string outfile;
     bool   csv_header  = true;
@@ -3397,6 +7407,7 @@ int main(int argc, char** argv) {
         else if (a == "-i" || a == "--interval")   { if (!arg_needs_value(a,i,argc,"seconds")) return 2; cfg.interval = atof(argv[++i]); }
         else if (a == "-n" || a == "--count")      { if (!arg_needs_value(a,i,argc,"samples")) return 2; cfg.count = atol(argv[++i]); }
         else if (a == "--once")                    { cfg.count = 1; }
+        else if (a == "-l" || a == "--loop")       { cfg.count = 0; }
         else if (a == "-f" || a == "--format")     {
             if (!arg_needs_value(a,i,argc,"table|csv|json")) return 2;
             string v = argv[++i];
@@ -3414,6 +7425,17 @@ int main(int argc, char** argv) {
         else if (a == "--pretty")                  { cfg.pretty     = true;  }
         else if (a == "--color")                   { g_color        = true;  }
         else if (a == "--no-clear")                { cfg.clear      = false; }
+        else if ((a == "-w" || a == "--width") && i + 1 < argc) {
+            // strtol, not atoi: atoi saturates an out-of-range string to
+            // LONG_MIN/LONG_MAX and then narrows implementation-definedly, so
+            // "-w -999999999999" came back positive and asked for the widest
+            // possible frame.  Anything not a plain non-negative number means
+            // "follow the terminal".
+            char* end = nullptr;
+            long v = strtol(argv[++i], &end, 10);
+            g_force_width = (end && *end == 0 && v >= 0)
+                          ? (int)min(v, (long)(W_MIN + 2 + NAME_EXTRA_MAX)) : 0;
+        }
         else if (a == "-L" || a == "--list")       { cfg.list_only  = true;  }
         else if (!a.empty() && a[0] == '-') {
             fprintf(stderr, "xpu-top: unknown option '%s'  (try --help)\n", a.c_str());

@@ -17,17 +17,17 @@ if ! command -v g++ >/dev/null 2>&1; then
 fi
 
 echo "Building $SRC -> $OUT"
-g++ -O2 -std=c++17 -Wall -Wextra -o "$OUT" "$SRC" -pthread
+g++ -O2 -std=c++17 -Wall -Wextra -o "$OUT" "$SRC" -pthread -ldl
 
 echo
 echo "Build succeeded: ./$OUT   (Copyright 2026 Circulus Inc)"
 echo
 echo "Quick start:"
-echo "  ./$OUT                        live table, 1 second refresh"
-echo "  ./$OUT -i 2                   live table, 2 second refresh"
-echo "  ./$OUT --once                 print one snapshot and exit"
-echo "  ./$OUT -f csv -o log.csv      stream CSV to a file"
-echo "  ./$OUT -f json | your_tool    stream NDJSON to another program"
+echo "  ./$OUT                        one snapshot, then exit"
+echo "  ./$OUT -l                     live table, 1 second refresh"
+echo "  ./$OUT -l -i 2                live table, 2 second refresh"
+echo "  ./$OUT -f csv -l -o log.csv   stream CSV to a file"
+echo "  ./$OUT -f json -l | your_tool stream NDJSON to another program"
 echo "  ./$OUT -h                     full help"
 echo
 echo "Notes:"
@@ -43,3 +43,9 @@ echo "  * Level Zero versions are read from the installed sonames; install"
 echo "    libze1 / libze-intel-gpu1 / intel-level-zero-npu to populate them."
 echo "  * Optional: install 'hwdata' for full PCI marketing names:"
 echo "      sudo apt install -y hwdata"
+echo "  * NVIDIA is optional and never linked: xpu-top dlopen's libnvidia-ml.so.1"
+echo "    at run time.  Install any NVIDIA driver to populate the NVIDIA columns;"
+echo "    no CUDA toolkit is needed.  Without it the binary still runs normally."
+echo "  * Jetson Orin: no NVML there by design, so the GPU is read from devfreq"
+echo "    and the INA3221 rails.  Jetson Thor uses the NVML path like a desktop"
+echo "    card.  Both build with the same command - aarch64 is supported."
