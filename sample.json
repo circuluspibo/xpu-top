@@ -1,0 +1,72 @@
+{
+  "timestamp": "2026-08-21T12:19:34",
+  "platform": "Linux",
+  "host": "kernel 6.17.0-41-generic",
+  "system_power_w": null,
+  "versions": {
+    "os": "Ubuntu 25.10",
+    "kernel": "kernel 6.17.0-41-generic",
+    "cpu_microcode": "0x114",
+    "gpu_driver": "xe 1.1.0",
+    "gpu_driver_desc": "Intel Xe2 Graphics",
+    "gpu_driver_date": null,
+    "gpu_firmware": "GuC 70.44.1  HuC 8.5.4",
+    "npu_driver": "intel_vpu 1.35.0",
+    "npu_driver_date": null,
+    "npu_firmware": "ARL_CLIENT_SILICON build 1.19.0",
+    "level_zero_loader": "1.28.6",
+    "level_zero_gpu": "1.15.38646",
+    "level_zero_npu": "1.35.0",
+    "wddm": null,
+    "cuda": null,
+    "nvml": null
+  },
+  "devices": [
+    {
+      "index": 0,
+      "type": "GPU",
+      "name": "Intel Arc Pro B70",
+      "driver": "xe",
+      "driver_version": "xe 1.1.0",
+      "firmware_version": "GuC 70.44.1  HuC 8.5.4",
+      "bus_id": "0000:03:00.0",
+      "memory_kind": "Dedicated",
+      "util_pct": 74.1,
+      "clock_cur_mhz": 2350,
+      "clock_max_mhz": 2800,
+      "mem_used_mib": 9840.0,
+      "mem_total_mib": 32656.0,
+      "mem_util_pct": 30.13,
+      "power_w": 182.4,
+      "power_limit_w": 230.0,
+      "temp_c": 68.0,
+      "core_classes": [],
+      "subunits": [
+        {
+          "name": "pci 0000:03:00.0  (discrete)",
+          "core_type": null,
+          "util_pct": null,
+          "clock_mhz": null,
+          "clock_max_mhz": null,
+          "power_w": null
+        },
+        {
+          "name": "engine rcs0",
+          "core_type": null,
+          "util_pct": 74.1,
+          "clock_mhz": null,
+          "clock_max_mhz": null,
+          "power_w": null
+        },
+        {
+          "name": "engine ccs0",
+          "core_type": null,
+          "util_pct": 68.9,
+          "clock_mhz": null,
+          "clock_max_mhz": null,
+          "power_w": null
+        }
+      ]
+    }
+  ]
+}
