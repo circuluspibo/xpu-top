@@ -1,5 +1,5 @@
 +---------------------------------------------------------------------------------------------+
-| XPU-TOP 0.6.3             Linux - amdgpu 3.61.0                                  ROCm 6.4.1 |
+| XPU-TOP 0.6.4             Linux - amdgpu 3.61.0                                  ROCm 6.4.1 |
 | 4 devices / Ubuntu 25.10 - kernel 6.17.0-41-generic             Copyright 2026 Circulus Inc |
 |---------------------------------------------+-----------------------+-----------------------|
 | Idx  Name                               Type|Clk Cur /  Clk Max MHz |Mem Use /  Mem Tot MiB |

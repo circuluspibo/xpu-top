@@ -4,6 +4,58 @@ All notable changes to XPU-TOP. This project follows [Semantic Versioning](https
 
 ---
 
+## [0.6.4] — 2026-11
+
+**More from AMD and NVIDIA, without root.**
+
+### Changed
+
+- **`install.sh` grants `CAP_PERFMON` by default** (asking for sudo once), so CPU watts, the Intel
+  engine view and VRAM *used* work for a normal user from the first run. `--no-perfmon` opts out;
+  every failure in this step is a warning, never an abort, and a `nosuid` install directory is
+  detected and reported. `setcap` is installed if missing.
+
+### Added — AMD
+
+- **CPU watts without root on Ryzen APUs.** The SMU's `gpu_metrics` table is world-readable.
+  On Ryzen AI 300, Strix Halo (Ryzen AI Max) and Krackan (format 3.0) the CPU row now takes
+  `average_apu_power` — the APU package: cores, GPU, NPU and SoC, the scope of Intel's RAPL
+  package — whenever RAPL is closed, with `average_all_core_power` (cores only, a firmware
+  estimate) on its own line. The "needs root" warning is not shown when watts are on screen.
+  `average_sys_power` is deliberately not used: it is a u16 in mW and cannot exceed 65.5 W.
+- **gpu_metrics 2.1** (Phoenix, Hawk Point, Rembrandt): per-core temperatures and the sum of
+  per-core power, no root. Offset 46 (named "gfx power", really the VDDCR_VDD rail) is not read.
+- **Radeon detail, all world-readable:** VBIOS version (firmware field), memory clock
+  (`freq2_input`), core voltage (`in0_input`), power-limit range (`power1_cap_min/max`), fan
+  maximum, video-engine busy (`vcn_busy_percent`, Strix Halo and RDNA4), current PCIe link
+  (the `*` line of `pp_dpm_pcie`), VRAM vendor.
+- **Per-CCD temperatures** from k10temp (Tccd1–16) on Ryzen 7000/9000, Threadripper and EPYC, on
+  one line. The temperature scan now reaches temp18 instead of temp8.
+- **Strix Halo iGPU** is named *Radeon 8050S / 8060S*.
+
+### Fixed — wrong number
+
+- **Socket power on gpu_metrics 2.1 APUs wrapped at 65.5 W.** Phoenix, Hawk Point, Rembrandt and
+  the Raphael / Granite Ridge desktop iGPU carry socket power as a 16-bit mW field, so an 8700G at
+  80 W read 14 W on the "socket power" line. That line is no longer shown on those parts.
+
+### Added — NVIDIA (all unprivileged NVML reads; any one may be N/A)
+
+- VBIOS version (firmware field); architecture, CUDA cores and memory-bus width.
+- P-state and the active clock-event reasons (power cap, HW slowdown, SW / HW thermal, power
+  brake, sync boost, idle …), masked by what the GPU supports.
+- Interval-average power from the energy counter (Δ mJ / Δ t), primed at start so a one-shot
+  run has it too; a counter that went backwards gives N/A.
+- Power-limit default and range; slowdown and shutdown temperatures (absolute values only — the
+  T.Limit field values are offsets and are not used).
+- Memory temperature (HBM parts), Grace module power (CPU + GPU + memory), PCIe link generation
+  and width, PCIe traffic from the byte counters, encoder / decoder / JPEG / OFA busy, every fan,
+  ECC volatile uncorrected count and remapped rows.
+- Field values are read with the 40-byte `nvmlFieldValue_t` layout checked against nvml.h 13.5,
+  and every entry's own return code is honoured.
+
+---
+
 ## [0.6.3] — 2026-11
 
 **Install it once, run it anywhere — and keep up with Linux 7.3 / 7.4, NVIDIA 620 and Zen 6.**

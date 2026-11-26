@@ -10,12 +10,12 @@
 #   ./install.sh --user           install to ~/.local/bin
 #   ./install.sh --system         install to /usr/local/bin (uses sudo)
 #   ./install.sh --prefix DIR     install to DIR/bin
-#   ./install.sh --perfmon        also grant CAP_PERFMON to the binary (see below)
+#   ./install.sh --no-perfmon     do NOT grant CAP_PERFMON (granted by default, see below)
 #   ./install.sh --uninstall      remove what a previous install put in place
 #
 # One-line install without cloning (fetches the source from GitHub):
 #   curl -fsSL https://raw.githubusercontent.com/circuluspibo/xpu-top/main/install.sh | bash
-#   curl -fsSL .../install.sh | bash -s -- --system --perfmon
+#   curl -fsSL .../install.sh | bash -s -- --system
 #
 # Copyright 2026 Circulus Inc
 # ---------------------------------------------------------------------------
@@ -25,7 +25,7 @@ REPO_RAW="${XPU_TOP_RAW:-https://raw.githubusercontent.com/circuluspibo/xpu-top/
 NAME="xpu-top"
 MODE="auto"          # auto | user | system | prefix
 PREFIX=""
-PERFMON=0
+PERFMON=1           # grant CAP_PERFMON by default: CPU watts without sudo
 UNINSTALL=0
 NO_DEPS=0
 NO_PATH=0
@@ -42,7 +42,8 @@ while [ $# -gt 0 ]; do
         --system)    MODE="system" ;;
         --prefix)    shift; [ $# -gt 0 ] || die "--prefix needs a directory"; MODE="prefix"; PREFIX="$1" ;;
         --prefix=*)  MODE="prefix"; PREFIX="${1#*=}" ;;
-        --perfmon)   PERFMON=1 ;;
+        --perfmon)   PERFMON=1 ;;          # kept for compatibility; now the default
+        --no-perfmon) PERFMON=0 ;;
         --no-deps)   NO_DEPS=1 ;;
         --no-path)   NO_PATH=1 ;;
         --uninstall) UNINSTALL=1 ;;
@@ -185,15 +186,41 @@ if [ "$PERFMON" -eq 1 ]; then
     # and xe/i915 VRAM "used" on older kernels.  It does NOT open the RAPL
     # sysfs energy counter (0400 since CVE-2020-8694) and grants nothing else.
     # Note: file capabilities are ignored on filesystems mounted nosuid.
-    step "Granting CAP_PERFMON"
-    if command -v setcap >/dev/null 2>&1; then
-        if as_root setcap cap_perfmon+ep "$TARGET" 2>/dev/null; then
-            say "cap_perfmon set on $TARGET"
-        else
-            say "setcap failed (kernel < 5.8 has no CAP_PERFMON); run 'sudo xpu-top' for watts instead"
+    # Granted by default so that watts and the Intel engine view work for a
+    # normal user; --no-perfmon skips it.  Every failure here is a warning,
+    # never an abort: the binary is already installed and works without it.
+    step "Granting CAP_PERFMON (watts without sudo; skip with --no-perfmon)"
+    PERFMON_OK=0
+    can_root=0
+    if [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; then can_root=1; fi
+    if ! command -v setcap >/dev/null 2>&1 && [ "$NO_DEPS" -eq 0 ] && [ "$can_root" -eq 1 ]; then
+        say "installing setcap"
+        if   command -v apt-get >/dev/null 2>&1; then as_root apt-get install -y -q libcap2-bin >/dev/null 2>&1 || true
+        elif command -v dnf     >/dev/null 2>&1; then as_root dnf install -y -q libcap >/dev/null 2>&1 || true
+        elif command -v yum     >/dev/null 2>&1; then as_root yum install -y -q libcap >/dev/null 2>&1 || true
+        elif command -v zypper  >/dev/null 2>&1; then as_root zypper --non-interactive install libcap-progs >/dev/null 2>&1 || true
+        elif command -v pacman  >/dev/null 2>&1; then as_root pacman -S --noconfirm --needed libcap >/dev/null 2>&1 || true
+        elif command -v apk     >/dev/null 2>&1; then as_root apk add --no-cache libcap >/dev/null 2>&1 || true
+        fi
+    fi
+    SETCAP="$(command -v setcap || true)"
+    [ -z "$SETCAP" ] && [ -x /usr/sbin/setcap ] && SETCAP=/usr/sbin/setcap
+    [ -z "$SETCAP" ] && [ -x /sbin/setcap ] && SETCAP=/sbin/setcap
+    if [ -z "$SETCAP" ]; then
+        say "setcap not available (package libcap2-bin / libcap) - skipped"
+    elif [ "$can_root" -eq 0 ]; then
+        say "needs sudo, which is not available - skipped"
+    elif as_root "$SETCAP" cap_perfmon+ep "$TARGET" 2>/dev/null; then
+        PERFMON_OK=1
+        say "cap_perfmon set on $TARGET"
+        if command -v findmnt >/dev/null 2>&1 &&
+           findmnt -no OPTIONS --target "$BINDIR" 2>/dev/null | tr ',' '\n' | grep -qx nosuid; then
+            say "warning: $BINDIR is on a nosuid mount, where file capabilities are ignored"
+            say "         reinstall with --system to put the binary in /usr/local/bin"
+            PERFMON_OK=0
         fi
     else
-        say "setcap not found (package libcap2-bin / libcap) - skipped"
+        say "setcap failed (sudo was refused, or the kernel is older than 5.8); 'sudo xpu-top' still gives watts"
     fi
 fi
 
@@ -224,10 +251,10 @@ step "Done"
 say "run it from anywhere:"
 say "  $NAME              one snapshot"
 say "  $NAME -l           live view"
-if [ "$PERFMON" -eq 1 ]; then
+if [ "$PERFMON" -eq 1 ] && [ "${PERFMON_OK:-0}" -eq 1 ]; then
     say "  CPU watts without sudo: enabled (CAP_PERFMON)"
 else
-    say "  CPU watts without sudo: re-run with --perfmon, or use 'sudo $NAME'"
+    say "  CPU watts without sudo: not enabled - use 'sudo $NAME', or re-run install.sh with sudo available"
 fi
 say "  $NAME --help       everything else"
 say "uninstall: install.sh --uninstall"

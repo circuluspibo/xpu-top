@@ -6,7 +6,7 @@
 
 **One table for every accelerator in the machine — Intel, AMD and NVIDIA; CPU, iGPU, dGPU and NPU; x86 and ARM; Linux and Windows.**
 
-[![Release](https://img.shields.io/badge/release-v0.6.3-6EE7B7.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v0.6.4-6EE7B7.svg)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%2010%2F11-lightgrey.svg)]()
 [![Vendors](https://img.shields.io/badge/vendors-Intel%20%7C%20AMD%20%7C%20NVIDIA-orange.svg)]()
@@ -88,8 +88,9 @@ sudo xpu-top -l                   # live view; sudo unlocks RAPL watts
 ```
 
 From a clone: `./install.sh` (per-user `~/.local/bin`, or `/usr/local/bin` as root).
-Options: `--system`, `--user`, `--prefix DIR`, `--perfmon` (grant `CAP_PERFMON` so perf-based
-watts and the Intel engine view work without sudo), `--uninstall`.
+It also grants the binary `CAP_PERFMON` (asking for sudo once), so CPU watts and the Intel engine
+view work without sudo from then on; `--no-perfmon` skips that. Other options: `--system`,
+`--user`, `--prefix DIR`, `--uninstall`.
 
 **Windows** — no admin rights needed; builds with Visual Studio Build Tools or MinGW-w64 and adds
 `%LOCALAPPDATA%\Programs\xpu-top` to the user `PATH`:
@@ -110,7 +111,7 @@ No package manager, no submodules, no SDK. One `.cpp` file, C++17, ~8,300 lines.
 
 ```
 +---------------------------------------------------------------------------------------------+
-| XPU-TOP 0.6.3             Linux - xe 1.1.0                                Level Zero 1.28.6 |
+| XPU-TOP 0.6.4             Linux - xe 1.1.0                                Level Zero 1.28.6 |
 | 5 devices / Ubuntu 25.10 - kernel 6.17.0-41-generic             Copyright 2026 Circulus Inc |
 |---------------------------------------------+-----------------------+-----------------------|
 | Idx  Name                               Type|Clk Cur /  Clk Max MHz |Mem Use /  Mem Tot MiB |
@@ -232,7 +233,7 @@ Windows, so every Core, Core Ultra, Xeon, Ryzen, Threadripper and EPYC reports c
 
 ```
 +---------------------------------------------------------------------------------------------+
-| XPU-TOP 0.6.3             Linux - amdgpu 3.61.0                                  ROCm 6.4.1 |
+| XPU-TOP 0.6.4             Linux - amdgpu 3.61.0                                  ROCm 6.4.1 |
 | 4 devices / Ubuntu 25.10 - kernel 6.17.0-41-generic             Copyright 2026 Circulus Inc |
 |---------------------------------------------+-----------------------+-----------------------|
 | Idx  Name                               Type|Clk Cur /  Clk Max MHz |Mem Use /  Mem Tot MiB |
@@ -257,8 +258,18 @@ Windows, so every Core, Core Ultra, Xeon, Ryzen, Threadripper and EPYC reports c
 Full sample: [`docs/sample-output-amd.txt`](docs/sample-output-amd.txt)
 
 On AMD the `amdgpu` driver is unusually generous: `gpu_busy_percent`, VRAM, clocks, power,
-power cap, per-sensor temperatures and fan RPM are **all world-readable** — no root needed
-for anything except CPU package power. That is a nicer surface than Intel offers.
+power cap, per-sensor temperatures and fan RPM are **all world-readable** — no root needed.
+That is a nicer surface than Intel offers, and since 0.6.4 XPU-TOP uses all of it:
+
+* **CPU watts without root on Ryzen APUs.** The SMU's `gpu_metrics` table is world-readable,
+  so on Ryzen AI 300, Strix Halo (Ryzen AI Max) and Krackan the CPU row shows the **APU package
+  power** — cores, GPU, NPU and SoC, the same scope as Intel's RAPL package — with a cores-only
+  estimate beside it. Phoenix, Hawk Point and Rembrandt give per-core power and temperatures.
+  Desktop Ryzen without an iGPU has no unprivileged power source; `install.sh` grants
+  `CAP_PERFMON`, which covers it.
+* **Radeon detail**, no root: VBIOS version, memory clock, core voltage, power-limit range,
+  fan maximum, video-engine busy, PCIe link speed and width, VRAM vendor.
+* **Per-CCD temperatures** on Ryzen 7000/9000, Threadripper and EPYC.
 
 Four AMD-specific notes:
 
@@ -326,7 +337,7 @@ both. (Layout is real; the readings below are illustrative.)
 
 ```
 +---------------------------------------------------------------------------------------------+
-| XPU-TOP 0.6.3             Linux - nvidia 580.95.05                                CUDA 13.0 |
+| XPU-TOP 0.6.4             Linux - nvidia 580.95.05                                CUDA 13.0 |
 | 3 devices / Ubuntu 24.04.3 LTS - kernel 6.14.0-32-generic       Copyright 2026 Circulus Inc |
 |---------------------------------------------+-----------------------+-----------------------|
 | Idx  Name                               Type|Clk Cur /  Clk Max MHz |Mem Use /  Mem Tot MiB |
@@ -365,6 +376,23 @@ answer here, not double-counting.
 The CPU row on a Spark shows temperature and clocks but `N/A` watts. That is not a gap in
 XPU-TOP: NVIDIA has said there is no method to monitor GB10 CPU power and no plan to expose
 the rails.
+
+Beyond the table row, every NVIDIA GPU gets what `nvidia-smi -q` shows without root, each line
+only where the card supports it:
+
+```
+| GPU0     Blackwell, 24064 CUDA cores, 512-bit memory bus             N/A         N/A         N/A |
+| GPU0     power limit default 600 W, range 150-600 W                  N/A         N/A         N/A |
+| GPU0     temp limits: slowdown 92C shutdown 97C                      N/A         N/A         N/A |
+| GPU0     perf state P0  clocks limited by: sw-power-cap              N/A         N/A         N/A |
+| GPU0     power, interval average (energy counter)                    N/A         N/A    408.30 W |
+| GPU0     pcie link Gen5 x16 (max Gen5 x16)                           N/A         N/A         N/A |
+| GPU0     engine enc                                                 12.0         N/A         N/A |
+| GPU0     ECC on: 0 uncorrected (volatile)                            N/A         N/A         N/A |
+```
+
+The VBIOS version goes in the firmware field (`-d`, CSV, JSON). Memory temperature appears on HBM
+parts, module power (CPU + GPU + memory) on Grace systems.
 
 ---
 
@@ -761,7 +789,9 @@ you have.
 
 ## Releases
 
-See [CHANGELOG.md](CHANGELOG.md). Current release: **v0.6.3** — installers for Linux and Windows, and fixes for the
+See [CHANGELOG.md](CHANGELOG.md). Current release: **v0.6.4** — AMD CPU watts without root on Ryzen APUs, and the full
+unprivileged detail set for Radeon and NVIDIA GPUs. v0.6.3 added installers for Linux and
+Windows, and fixes for the
 latest kernel, driver and silicon releases (Linux 7.3 / 7.4, NVIDIA 620 / CUDA 13.5, Zen 6,
 Panther Lake-H, Crescent Island). v0.6.2 was a second review pass across
 Intel, AMD and NVIDIA, Ubuntu 26.04 support, and the v0.6.1 audit against the latest silicon.

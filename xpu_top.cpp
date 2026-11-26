@@ -79,7 +79,7 @@
 //  Build: ./build.sh   (Linux)   |   build.bat   (Windows)
 // ============================================================================
 
-#define XPU_TOP_VERSION   "0.6.3"
+#define XPU_TOP_VERSION   "0.6.4"
 #define XPU_TOP_NAME      "XPU-TOP"
 #define XPU_TOP_COPYRIGHT "Copyright 2026 Circulus Inc"
 
@@ -811,6 +811,18 @@ struct NvmlPciInfo {
 };
 enum { NVML_CLOCK_GRAPHICS = 0, NVML_CLOCK_SM = 1, NVML_CLOCK_MEM = 2 };
 
+// nvml.h nvmlFieldValue_t: 40 bytes on every ABI (the union is 8 bytes),
+// value at offset 32.  Checked against nvml.h 13.5 / pynvml 13.615.
+union NvmlValue { double d; int si; unsigned int ui; unsigned long ul;
+                  unsigned long long ull; long long sll; unsigned short us; };
+struct NvmlFieldValue {
+    unsigned int fieldId, scopeId;
+    long long    timestamp, latencyUsec;
+    int          valueType, nvmlReturn;
+    NvmlValue    value;
+};
+static_assert(sizeof(NvmlFieldValue) == 40, "nvmlFieldValue_t layout");
+
 struct NvmlLib {
     bool ok = false;
 #if IS_WINDOWS
@@ -835,6 +847,32 @@ struct NvmlLib {
     int (*DeviceGetMaxClockInfo)(NvmlDevice, int, unsigned int*) = nullptr;
     int (*DeviceGetFanSpeed)(NvmlDevice, unsigned int*) = nullptr;
     int (*DeviceGetMigMode)(NvmlDevice, unsigned int*, unsigned int*) = nullptr;
+    // ---- detail calls (all unprivileged reads; any may be absent -> N/A) ----
+    int (*DeviceGetVbiosVersion)(NvmlDevice, char*, unsigned int) = nullptr;
+    int (*DeviceGetPerformanceState)(NvmlDevice, int*) = nullptr;
+    int (*DeviceGetClocksEventReasons)(NvmlDevice, unsigned long long*) = nullptr;
+    int (*DeviceGetSupportedClocksEventReasons)(NvmlDevice, unsigned long long*) = nullptr;
+    int (*DeviceGetCurrPcieLinkGeneration)(NvmlDevice, unsigned int*) = nullptr;
+    int (*DeviceGetCurrPcieLinkWidth)(NvmlDevice, unsigned int*) = nullptr;
+    int (*DeviceGetMaxPcieLinkGeneration)(NvmlDevice, unsigned int*) = nullptr;
+    int (*DeviceGetMaxPcieLinkWidth)(NvmlDevice, unsigned int*) = nullptr;
+    int (*DeviceGetEncoderUtilization)(NvmlDevice, unsigned int*, unsigned int*) = nullptr;
+    int (*DeviceGetDecoderUtilization)(NvmlDevice, unsigned int*, unsigned int*) = nullptr;
+    int (*DeviceGetJpgUtilization)(NvmlDevice, unsigned int*, unsigned int*) = nullptr;
+    int (*DeviceGetOfaUtilization)(NvmlDevice, unsigned int*, unsigned int*) = nullptr;
+    int (*DeviceGetTotalEnergyConsumption)(NvmlDevice, unsigned long long*) = nullptr;
+    int (*DeviceGetPowerManagementLimitConstraints)(NvmlDevice, unsigned int*, unsigned int*) = nullptr;
+    int (*DeviceGetPowerManagementDefaultLimit)(NvmlDevice, unsigned int*) = nullptr;
+    int (*DeviceGetTemperatureThreshold)(NvmlDevice, int, unsigned int*) = nullptr;
+    int (*DeviceGetNumFans)(NvmlDevice, unsigned int*) = nullptr;
+    int (*DeviceGetFanSpeedV2)(NvmlDevice, unsigned int, unsigned int*) = nullptr;
+    int (*DeviceGetFieldValues)(NvmlDevice, int, NvmlFieldValue*) = nullptr;
+    int (*DeviceGetArchitecture)(NvmlDevice, unsigned int*) = nullptr;
+    int (*DeviceGetNumGpuCores)(NvmlDevice, unsigned int*) = nullptr;
+    int (*DeviceGetMemoryBusWidth)(NvmlDevice, unsigned int*) = nullptr;
+    int (*DeviceGetEccMode)(NvmlDevice, int*, int*) = nullptr;
+    int (*DeviceGetTotalEccErrors)(NvmlDevice, int, int, unsigned long long*) = nullptr;
+    int (*DeviceGetRemappedRows)(NvmlDevice, unsigned int*, unsigned int*, unsigned int*, unsigned int*) = nullptr;
     int (*DeviceGetPciInfo)(NvmlDevice, NvmlPciInfo*) = nullptr;
     int (*SystemGetDriverVersion)(char*, unsigned int) = nullptr;
     int (*SystemGetNVMLVersion)(char*, unsigned int) = nullptr;
@@ -910,6 +948,34 @@ struct NvmlLib {
         *(void**)&DeviceGetMaxClockInfo      = sym("nvmlDeviceGetMaxClockInfo");
         *(void**)&DeviceGetFanSpeed          = sym("nvmlDeviceGetFanSpeed");
         *(void**)&DeviceGetMigMode           = sym("nvmlDeviceGetMigMode");
+        *(void**)&DeviceGetVbiosVersion      = sym("nvmlDeviceGetVbiosVersion");
+        *(void**)&DeviceGetPerformanceState  = sym("nvmlDeviceGetPerformanceState");
+        // Renamed in NVML 13; the old name is still exported but deprecated.
+        *(void**)&DeviceGetClocksEventReasons = sym("nvmlDeviceGetCurrentClocksEventReasons",
+                                                    "nvmlDeviceGetCurrentClocksThrottleReasons");
+        *(void**)&DeviceGetSupportedClocksEventReasons = sym("nvmlDeviceGetSupportedClocksEventReasons",
+                                                             "nvmlDeviceGetSupportedClocksThrottleReasons");
+        *(void**)&DeviceGetCurrPcieLinkGeneration = sym("nvmlDeviceGetCurrPcieLinkGeneration");
+        *(void**)&DeviceGetCurrPcieLinkWidth      = sym("nvmlDeviceGetCurrPcieLinkWidth");
+        *(void**)&DeviceGetMaxPcieLinkGeneration  = sym("nvmlDeviceGetMaxPcieLinkGeneration");
+        *(void**)&DeviceGetMaxPcieLinkWidth       = sym("nvmlDeviceGetMaxPcieLinkWidth");
+        *(void**)&DeviceGetEncoderUtilization     = sym("nvmlDeviceGetEncoderUtilization");
+        *(void**)&DeviceGetDecoderUtilization     = sym("nvmlDeviceGetDecoderUtilization");
+        *(void**)&DeviceGetJpgUtilization         = sym("nvmlDeviceGetJpgUtilization");
+        *(void**)&DeviceGetOfaUtilization         = sym("nvmlDeviceGetOfaUtilization");
+        *(void**)&DeviceGetTotalEnergyConsumption = sym("nvmlDeviceGetTotalEnergyConsumption");
+        *(void**)&DeviceGetPowerManagementLimitConstraints = sym("nvmlDeviceGetPowerManagementLimitConstraints");
+        *(void**)&DeviceGetPowerManagementDefaultLimit     = sym("nvmlDeviceGetPowerManagementDefaultLimit");
+        *(void**)&DeviceGetTemperatureThreshold   = sym("nvmlDeviceGetTemperatureThreshold");
+        *(void**)&DeviceGetNumFans                = sym("nvmlDeviceGetNumFans");
+        *(void**)&DeviceGetFanSpeedV2             = sym("nvmlDeviceGetFanSpeed_v2");
+        *(void**)&DeviceGetFieldValues            = sym("nvmlDeviceGetFieldValues");
+        *(void**)&DeviceGetArchitecture           = sym("nvmlDeviceGetArchitecture");
+        *(void**)&DeviceGetNumGpuCores            = sym("nvmlDeviceGetNumGpuCores");
+        *(void**)&DeviceGetMemoryBusWidth         = sym("nvmlDeviceGetMemoryBusWidth");
+        *(void**)&DeviceGetEccMode                = sym("nvmlDeviceGetEccMode");
+        *(void**)&DeviceGetTotalEccErrors         = sym("nvmlDeviceGetTotalEccErrors");
+        *(void**)&DeviceGetRemappedRows           = sym("nvmlDeviceGetRemappedRows");
         *(void**)&DeviceGetPciInfo           = sym("nvmlDeviceGetPciInfo_v3", "nvmlDeviceGetPciInfo_v2");
         *(void**)&SystemGetDriverVersion     = sym("nvmlSystemGetDriverVersion");
         *(void**)&SystemGetNVMLVersion       = sym("nvmlSystemGetNVMLVersion");
@@ -953,6 +1019,17 @@ struct NvGpu {
     unsigned int pci_dev_id = 0;    // (device << 16) | vendor, as NVML packs it
     bool         claimed    = false; // already matched to a DXGI adapter
     bool         shared_bus = false; // another handle reports the same PCI address
+    // static details, read once
+    bool         statics_read = false;
+    string       vbios, static_line, limits_line, thresh_line;
+    // energy counter, for the interval-average power
+    unsigned long long prev_mj = 0;
+    int64_t      prev_mj_ns = 0;
+    bool         have_prev_mj = false;
+    // PCIe byte counters (field values 197 / 198)
+    unsigned long long prev_tx = 0, prev_rx = 0;
+    int64_t      prev_pcie_ns = 0;
+    bool         have_prev_pcie = false;
 };
 
 struct NvmlState {
@@ -1018,6 +1095,26 @@ static void nvml_init(NvmlState& st) {
     for (auto& a : st.gpus)
         for (auto& b : st.gpus)
             if (&a != &b && !a.bus_id.empty() && a.bus_id == b.bus_id) a.shared_bus = true;
+    // Prime the delta counters (energy, PCIe bytes): the default run is ONE
+    // sample one interval after start, and a counter first read there would
+    // never produce a value.
+    for (auto& g : st.gpus) {
+        unsigned long long mj = 0;
+        if (L.DeviceGetTotalEnergyConsumption && L.DeviceGetTotalEnergyConsumption(g.dev, &mj) == NVML_OK) {
+            g.prev_mj = mj; g.prev_mj_ns = now_ns_mono(); g.have_prev_mj = true;
+        }
+        if (L.DeviceGetFieldValues) {
+            NvmlFieldValue fv[2];
+            memset(fv, 0, sizeof(fv));
+            fv[0].fieldId = 197; fv[1].fieldId = 198;
+            if (L.DeviceGetFieldValues(g.dev, 2, fv) == NVML_OK &&
+                fv[0].nvmlReturn == NVML_OK && fv[1].nvmlReturn == NVML_OK &&
+                fv[0].valueType == 3 && fv[1].valueType == 3) {
+                g.prev_tx = fv[0].value.ull; g.prev_rx = fv[1].value.ull;
+                g.prev_pcie_ns = now_ns_mono(); g.have_prev_pcie = true;
+            }
+        }
+    }
 }
 
 // NVML documents NOT_SUPPORTED for the memory query only on integrated
@@ -1040,7 +1137,9 @@ static bool nvml_is_integrated(unsigned device_id) {
 // In `overlay` mode the caller has already established the device's identity
 // (on Windows that comes from DXGI, which is authoritative for adapter naming
 // and LUID), so only the sensor fields are written.
-static void nvml_fill_device(NvmlState& st, const NvGpu& g, Device& out, int idx,
+static void nvml_fill_details(NvmlLib& L, NvGpu& g, Device& out, int idx);
+
+static void nvml_fill_device(NvmlState& st, NvGpu& g, Device& out, int idx,
                              bool overlay = false) {
     NvmlLib& L = st.lib;
     if (!overlay) {
@@ -1223,6 +1322,192 @@ static void nvml_fill_device(NvmlState& st, const NvGpu& g, Device& out, int idx
             su.name  = sfmt("fan: %u%% of max", pct);
             out.subs.push_back(su);
         }
+    }
+    nvml_fill_details(L, g, out, idx);
+}
+
+// Unprivileged NVML details - what `nvidia-smi -q` shows without root.  Every
+// call is optional: a missing symbol (older driver) or NOT_SUPPORTED (GeForce,
+// MIG, GB10 / Thor) simply leaves that line out.  Nothing here is estimated.
+static void nvml_fill_details(NvmlLib& L, NvGpu& g, Device& out, int idx) {
+    const string owner = "GPU" + to_string(idx);
+    auto add = [&](const string& name, Opt util = Opt(), Opt clk = Opt(), Opt pw = Opt()) {
+        SubUnit su; su.owner = owner; su.name = name;
+        su.util_pct = util; su.clock_mhz = clk; su.power_w = pw;
+        out.subs.push_back(su);
+    };
+
+    // ---- static facts, read once ----
+    if (!g.statics_read) {
+        g.statics_read = true;
+        char vb[64] = {0};
+        if (L.DeviceGetVbiosVersion && L.DeviceGetVbiosVersion(g.dev, vb, sizeof(vb) - 1) == NVML_OK && vb[0])
+            g.vbios = vb;
+        static const char* ARCH[] = { "", "", "Kepler", "Maxwell", "Pascal", "Volta", "Turing",
+                                      "Ampere", "Ada", "Hopper", "Blackwell", "", "", "Rubin" };
+        string parts;
+        unsigned int v = 0;
+        if (L.DeviceGetArchitecture && L.DeviceGetArchitecture(g.dev, &v) == NVML_OK &&
+            v < sizeof(ARCH) / sizeof(*ARCH) && ARCH[v][0])
+            parts = ARCH[v];
+        if (L.DeviceGetNumGpuCores && L.DeviceGetNumGpuCores(g.dev, &v) == NVML_OK && v > 0)
+            parts += (parts.empty() ? "" : ", ") + sfmt("%u CUDA cores", v);
+        if (L.DeviceGetMemoryBusWidth && L.DeviceGetMemoryBusWidth(g.dev, &v) == NVML_OK && v > 0)
+            parts += (parts.empty() ? "" : ", ") + sfmt("%u-bit memory bus", v);
+        g.static_line = parts;
+        unsigned int mn = 0, mx = 0, df = 0;
+        bool haveC = L.DeviceGetPowerManagementLimitConstraints &&
+                     L.DeviceGetPowerManagementLimitConstraints(g.dev, &mn, &mx) == NVML_OK && mx > 0;
+        bool haveD = L.DeviceGetPowerManagementDefaultLimit &&
+                     L.DeviceGetPowerManagementDefaultLimit(g.dev, &df) == NVML_OK && df > 0;
+        if (haveC || haveD) {
+            g.limits_line = "power limit";
+            if (haveD) g.limits_line += sfmt(" default %.0f W", df / 1000.0);
+            if (haveC) g.limits_line += sfmt(", range %.0f-%.0f W", mn / 1000.0, mx / 1000.0);
+        }
+        // Absolute thresholds (types SLOWDOWN=1, SHUTDOWN=0).  The T.Limit
+        // field values are OFFSETS and are deliberately not used here.
+        unsigned int slow = 0, shut = 0;
+        bool hs = L.DeviceGetTemperatureThreshold && L.DeviceGetTemperatureThreshold(g.dev, 1, &slow) == NVML_OK && slow > 0;
+        bool hd = L.DeviceGetTemperatureThreshold && L.DeviceGetTemperatureThreshold(g.dev, 0, &shut) == NVML_OK && shut > 0;
+        if (hs || hd)
+            g.thresh_line = string("temp limits:") + (hs ? sfmt(" slowdown %uC", slow) : "")
+                          + (hd ? sfmt(" shutdown %uC", shut) : "");
+    }
+    if (!g.vbios.empty() && out.firmware_ver.empty()) out.firmware_ver = "VBIOS " + g.vbios;
+    if (!g.static_line.empty()) add(g.static_line);
+    if (!g.limits_line.empty()) add(g.limits_line);
+    if (!g.thresh_line.empty()) add(g.thresh_line);
+
+    // ---- performance state and why the clocks are where they are ----
+    {
+        int ps = -1;
+        string line;
+        if (L.DeviceGetPerformanceState && L.DeviceGetPerformanceState(g.dev, &ps) == NVML_OK &&
+            ps >= 0 && ps <= 15)
+            line = sfmt("P%d", ps);
+        unsigned long long r = 0, sup = ~0ULL;
+        if (L.DeviceGetClocksEventReasons && L.DeviceGetClocksEventReasons(g.dev, &r) == NVML_OK) {
+            if (L.DeviceGetSupportedClocksEventReasons) {
+                unsigned long long m = 0;
+                if (L.DeviceGetSupportedClocksEventReasons(g.dev, &m) == NVML_OK) sup = m;
+            }
+            r &= sup;
+            static const struct { unsigned long long bit; const char* tag; } RS[] = {
+                {0x1, "idle"}, {0x2, "app-clocks"}, {0x4, "sw-power-cap"}, {0x8, "hw-slowdown"},
+                {0x10, "sync-boost"}, {0x20, "sw-thermal"}, {0x40, "hw-thermal"},
+                {0x80, "hw-power-brake"}, {0x100, "display-clock"} };
+            string tags;
+            for (const auto& e : RS) if (r & e.bit) tags += string(tags.empty() ? "" : " ") + e.tag;
+            line += string(line.empty() ? "" : "  ") + "clocks limited by: " + (tags.empty() ? "nothing" : tags);
+        }
+        if (!line.empty()) add("perf state " + line);
+    }
+
+    // ---- average power over the interval, from the energy counter ----
+    // GetPowerUsage is a short-window reading; the mJ counter (Volta+) gives
+    // the true mean between two samples.  A counter that went backwards
+    // (driver reload) or a too-short interval gives N/A, not a number.
+    if (L.DeviceGetTotalEnergyConsumption) {
+        unsigned long long mj = 0;
+        if (L.DeviceGetTotalEnergyConsumption(g.dev, &mj) == NVML_OK) {
+            int64_t t = now_ns_mono();
+            if (g.have_prev_mj && mj >= g.prev_mj && t - g.prev_mj_ns > 50000000LL) {
+                double w = (double)(mj - g.prev_mj) / ((t - g.prev_mj_ns) / 1e6);   // mJ/ms = W
+                if (w >= 0 && w < 5000) add("power, interval average (energy counter)", Opt(), Opt(), Opt(w));
+            }
+            g.prev_mj = mj; g.prev_mj_ns = t; g.have_prev_mj = true;
+        }
+    }
+
+    // ---- field values: memory temperature, Grace module power, PCIe bytes ----
+    if (L.DeviceGetFieldValues) {
+        NvmlFieldValue fv[4];
+        memset(fv, 0, sizeof(fv));
+        fv[0].fieldId = 82;                     // NVML_FI_DEV_MEMORY_TEMP (C)
+        fv[1].fieldId = 186; fv[1].scopeId = 1; // POWER_INSTANT, MODULE scope (Grace: CPU+GPU)
+        fv[2].fieldId = 197;                    // PCIE_COUNT_TX_BYTES
+        fv[3].fieldId = 198;                    // PCIE_COUNT_RX_BYTES
+        if (L.DeviceGetFieldValues(g.dev, 4, fv) == NVML_OK) {
+            auto asU64 = [](const NvmlFieldValue& f, unsigned long long& o) {
+                switch (f.valueType) {
+                    case 1: o = f.value.ui;  return true;
+                    case 2: o = f.value.ul;  return true;
+                    case 3: o = f.value.ull; return true;
+                    case 6: o = f.value.us;  return true;
+                    case 5: if (f.value.si < 0) return false; o = (unsigned long long)f.value.si; return true;
+                    case 4: if (f.value.sll < 0) return false; o = (unsigned long long)f.value.sll; return true;
+                    default: return false;
+                }
+            };
+            unsigned long long v = 0;
+            if (fv[0].nvmlReturn == NVML_OK && asU64(fv[0], v) && v > 0 && v < 150)
+                add(sfmt("memory temperature %lluC", v));
+            if (fv[1].nvmlReturn == NVML_OK && asU64(fv[1], v) && v > 0)
+                add("module power (CPU+GPU+memory)", Opt(), Opt(), Opt(v / 1000.0));
+            unsigned long long tx = 0, rx = 0;
+            if (fv[2].nvmlReturn == NVML_OK && fv[3].nvmlReturn == NVML_OK &&
+                asU64(fv[2], tx) && asU64(fv[3], rx)) {
+                int64_t t = now_ns_mono();
+                if (g.have_prev_pcie && tx >= g.prev_tx && rx >= g.prev_rx && t > g.prev_pcie_ns) {
+                    double dt = (t - g.prev_pcie_ns) / 1e9;
+                    add(sfmt("pcie traffic tx %.0f / rx %.0f MiB/s",
+                             (tx - g.prev_tx) / dt / 1048576.0, (rx - g.prev_rx) / dt / 1048576.0));
+                }
+                g.prev_tx = tx; g.prev_rx = rx; g.prev_pcie_ns = t; g.have_prev_pcie = true;
+            }
+        }
+    }
+
+    // ---- PCIe link: idle downtraining (Gen1) is normal, not a fault ----
+    {
+        unsigned int cg = 0, cw = 0, mg = 0, mw = 0;
+        bool c = L.DeviceGetCurrPcieLinkGeneration && L.DeviceGetCurrPcieLinkWidth &&
+                 L.DeviceGetCurrPcieLinkGeneration(g.dev, &cg) == NVML_OK &&
+                 L.DeviceGetCurrPcieLinkWidth(g.dev, &cw) == NVML_OK && cg && cw;
+        bool m = L.DeviceGetMaxPcieLinkGeneration && L.DeviceGetMaxPcieLinkWidth &&
+                 L.DeviceGetMaxPcieLinkGeneration(g.dev, &mg) == NVML_OK &&
+                 L.DeviceGetMaxPcieLinkWidth(g.dev, &mw) == NVML_OK && mg && mw;
+        if (c) add(sfmt("pcie link Gen%u x%u", cg, cw) + (m ? sfmt(" (max Gen%u x%u)", mg, mw) : string()));
+    }
+
+    // ---- media engines ----
+    {
+        struct { int (*fn)(NvmlDevice, unsigned int*, unsigned int*); const char* tag; } E[] = {
+            { L.DeviceGetEncoderUtilization, "enc" }, { L.DeviceGetDecoderUtilization, "dec" },
+            { L.DeviceGetJpgUtilization, "jpg" },     { L.DeviceGetOfaUtilization, "ofa" } };
+        for (const auto& e : E) {
+            unsigned int pct = 0, per = 0;
+            if (e.fn && e.fn(g.dev, &pct, &per) == NVML_OK && pct <= 100)
+                add(string("engine ") + e.tag, Opt((double)pct));
+        }
+    }
+
+    // ---- additional fans (the first is already shown) ----
+    if (L.DeviceGetNumFans && L.DeviceGetFanSpeedV2) {
+        unsigned int n = 0;
+        if (L.DeviceGetNumFans(g.dev, &n) == NVML_OK && n > 1 && n <= 16)
+            for (unsigned int i = 1; i < n; i++) {
+                unsigned int pct = 0;
+                if (L.DeviceGetFanSpeedV2(g.dev, i, &pct) == NVML_OK)
+                    add(sfmt("fan%u: %u%% of max", i + 1, pct));
+            }
+    }
+
+    // ---- memory health (datacenter / workstation parts) ----
+    {
+        int cur = 0, pend = 0;
+        if (L.DeviceGetEccMode && L.DeviceGetEccMode(g.dev, &cur, &pend) == NVML_OK && cur == 1) {
+            unsigned long long unc = 0;
+            if (L.DeviceGetTotalEccErrors && L.DeviceGetTotalEccErrors(g.dev, 1, 0, &unc) == NVML_OK)
+                add(sfmt("ECC on: %llu uncorrected (volatile)", unc));
+            else
+                add("ECC on");
+        }
+        unsigned int rc = 0, ru = 0, rp = 0, rf = 0;
+        if (L.DeviceGetRemappedRows && L.DeviceGetRemappedRows(g.dev, &rc, &ru, &rp, &rf) == NVML_OK)
+            add(sfmt("remapped rows: %u correctable, %u uncorrectable%s%s", rc, ru,
+                     rp ? ", RESET PENDING" : "", rf ? ", REMAP FAILED" : ""));
     }
 }
 
@@ -1517,6 +1802,7 @@ static const PciName AMD_GPU_NEW[] = {
     {0x1900,"Radeon 760M / 780M"},              // Hawk Point
     {0x1901,"Radeon 740M"},                     // Hawk Point 2
     {0x1902,"Radeon 820M / 840M"},              // Krackan 2 (was a guess, now upstream)
+    {0x1586,"Radeon 8050S / 8060S"},              // Strix Halo; upstream lists three names in one
 };
 
 // AMD XDNA NPU.  The NPU is a function of the AMD *host* device, vendor 0x1022
@@ -4538,9 +4824,13 @@ static void rapl_sample(vector<RaplDomain>& doms) {
 // activity % [0-100], clocks MHz.
 struct ApuMetrics {
     bool ok = false;
+    int  fmt = 0;                 // 3 (gpu_metrics 3.0) or 2 (2.1)
     Opt  core_temp_max_c;
     Opt  gfx_w, ipu_w;
     Opt  npu_util_pct, ipu_clk_mhz;
+    Opt  apu_w;                   // 3.0: whole APU package (cores + GPU + NPU + SoC), mW u32
+    Opt  cores_w;                 // sum of per-core power (firmware estimate)
+    bool socket_u16 = false;      // 2.1: socket power is a u16 mW field - wraps at 65.5 W
 };
 
 
@@ -4551,10 +4841,39 @@ static ApuMetrics read_apu_metrics(const string& path) {
     ifstream f(xr(path), std::ios::binary);
     if (!f) return m;
     vector<uint8_t> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    if (b.size() < 264) return m;
+    if (b.size() < 4) return m;
     uint16_t size = (uint16_t)(b[0] | (b[1] << 8));
-    if (b[2] != 3 || b[3] != 0 || size < 264) return m;       // format 3, content 0 only
     auto u16 = [&](size_t o) { return (uint32_t)(b[o] | (b[o + 1] << 8)); };
+    // ---- gpu_metrics 2.1 (120 bytes): Phoenix / Hawk Point (SMU 13.0.4),
+    // Rembrandt (yellow_carp) and Raphael / Granite Ridge iGPU (13.0.5).
+    // Read here: per-core temperatures (centi-C, offset 8, 8 slots) and
+    // per-core power (u16 mW, offset 48, 8 slots).  NOT read: offset 46 is
+    // named average_gfx_power but carries VDDCR_VDD (a rail shared with the
+    // CPU), offset 42 is never filled, and 13.0.5 fills no core fields at all
+    // (they stay 0xFFFF and drop out by themselves).
+    if (b[2] == 2 && b[3] == 1) {
+        if (b.size() < 120 || size < 120) return m;
+        m.fmt = 2;
+        m.socket_u16 = true;
+        for (int i = 0; i < 8; i++) {
+            uint32_t v = u16(8 + 2 * (size_t)i);
+            if (v == 0xFFFF || v == 0) continue;
+            double c = v / 100.0;
+            if (c > 0 && c < 150 && (!m.core_temp_max_c.has || c > m.core_temp_max_c.v)) m.core_temp_max_c.set(c);
+        }
+        double sum = 0; int n = 0;
+        for (int i = 0; i < 8; i++) {
+            uint32_t v = u16(48 + 2 * (size_t)i);
+            if (v == 0xFFFF) continue;
+            sum += v / 1000.0; n++;
+        }
+        if (n) m.cores_w.set(sum);
+        m.ok = true;
+        return m;
+    }
+    if (b.size() < 264) return m;
+    if (b[2] != 3 || b[3] != 0 || size < 264) return m;       // format 3, content 0 only
+    m.fmt = 3;
     auto u32 = [&](size_t o) { return (uint32_t)b[o] | ((uint32_t)b[o + 1] << 8) |
                                       ((uint32_t)b[o + 2] << 16) | ((uint32_t)b[o + 3] << 24); };
     auto temp = [&](size_t o, Opt& out) {                     // centi-C
@@ -4590,6 +4909,14 @@ static ApuMetrics read_apu_metrics(const string& path) {
     }
     { uint32_t v = u16(116); if (v != 0xFFFF) m.ipu_w.set(v / 1000.0); }
     watts32(124, m.gfx_w);
+    // average_apu_power (u32 mW, offset 120): the APU package - cores, GFX,
+    // NPU and SoC - without a SmartShift dGPU, which socket power (112)
+    // includes.  The honest counterpart of Intel's RAPL package domain, and
+    // readable without root.  average_all_core_power (u32 mW, 132) is the
+    // cores-only firmware estimate.  Psys (168) is NOT used: it is a u16 in
+    // mW and cannot represent more than 65.5 W.
+    watts32(120, m.apu_w);
+    watts32(132, m.cores_w);
     // Time-filtered TARGET NPU clock: non-zero even while the NPU is gated,
     // so the caller shows it only when the NPU is actually doing work.
     { uint32_t v = u16(180); if (v != 0xFFFF && v > 0 && v < 10000) m.ipu_clk_mhz.set(v); }
@@ -5513,7 +5840,7 @@ static void linux_sample(LinuxState& st, Sample& s) {
         // named first.
         s.power_hint = "CPU watts need root or CAP_PERFMON (RAPL energy_uj is 0400, CVE-2020-8694).  "
                        "Once: sudo setcap cap_perfmon+ep \"$(command -v xpu-top)\"  "
-                       "(or install.sh --perfmon) - or run 'sudo xpu-top'.";
+                       "(install.sh does this) - or run 'sudo xpu-top'.";
     else if (!g_rapl_present && XPU_X86)
         // RAPL is an x86 interface.  Telling a Grace or Jetson user to load
         // intel_rapl_msr would just send them chasing a module that will never
@@ -5637,7 +5964,8 @@ static void linux_sample(LinuxState& st, Sample& s) {
             // carry a firmware offset, channel 1 "Tdie" - prefer Tdie when it
             // exists, because Tctl on those parts is offset by up to +27 C.
             Opt tctl, tdie, pkg;
-            for (int i = 1; i <= 8; i++) {
+            vector<pair<string, double>> ccd;      // k10temp Tccd1..16 (0444)
+            for (int i = 1; i <= 18; i++) {
                 long long mv;
                 string lbl;
                 rd_str(hw + "/temp" + to_string(i) + "_label", lbl);
@@ -5652,11 +5980,26 @@ static void linux_sample(LinuxState& st, Sample& s) {
                 if      (lbl == "Tdie")                        tdie.set(mv / 1000.0);
                 else if (lbl == "Tctl")                        tctl.set(mv / 1000.0);
                 else if (lbl.find("Package") != string::npos)  pkg.set(mv / 1000.0);
+                else if (lbl.rfind("Tccd", 0) == 0)            ccd.push_back({lbl, mv / 1000.0});
                 else if (i == 1 && !pkg.has)                   pkg.set(mv / 1000.0);
             }
             if      (tdie.has) { cpu.temp_c = tdie; got = true; }
             else if (tctl.has) { cpu.temp_c = tctl; got = true; }
             else if (pkg.has)  { cpu.temp_c = pkg;  got = true; }
+            // Per-CCD die temperatures: Ryzen 7000/9000 desktop, Threadripper,
+            // EPYC.  One line, so a 12-CCD part does not flood the table.
+            if (!ccd.empty()) {
+                string vals; int n = 0;
+                for (const auto& c : ccd) {
+                    if (c.second <= 0 || c.second >= 150) continue;
+                    vals += sfmt(" %.0f", c.second); n++;
+                }
+                string line = sfmt("CCD temps (%d), C:", n) + vals;
+                SubUnit su;
+                su.owner = "CPU";
+                su.name  = line;
+                cpu.subs.push_back(su);
+            }
         }
         // Upstream k10temp binds Strix Halo only from 6.18 (Ubuntu backports
         // it, 6.8.0 included); where it is missing, the SMU
@@ -5767,6 +6110,33 @@ static void linux_sample(LinuxState& st, Sample& s) {
             if (!cpu.power_w.has && np == sock)       cpu.power_w.set(pw);
             if (!cpu.power_limit_w.has && nc == sock) cpu.power_limit_w.set(cap);
         }
+    }
+
+    // ---- AMD APU: package power WITHOUT root, from the SMU's gpu_metrics ----
+    // gpu_metrics is world-readable, so on Ryzen AI 300 / Strix Halo /
+    // Krackan the CPU row gets watts even where RAPL is root-only.  The row
+    // takes the APU package figure (cores + GFX + NPU + SoC - the same scope as
+    // Intel's RAPL package); the cores-only estimate is listed beside it.
+    // On 2.1 parts (Phoenix, Hawk Point, Rembrandt) there is no package
+    // field, and the cores-only sum is the most that can be said.
+    if (apu.ok) {
+        if (apu.apu_w.has) {
+            SubUnit su;
+            su.owner = "CPU"; su.name = "APU package: CPU+GPU+NPU+SoC (gpu_metrics)";
+            su.power_w = apu.apu_w;
+            cpu.subs.push_back(su);
+            if (!cpu.power_w.has) cpu.power_w = apu.apu_w;
+        }
+        if (apu.cores_w.has) {
+            SubUnit su;
+            su.owner = "CPU"; su.name = "CPU cores only (firmware estimate, gpu_metrics)";
+            su.power_w = apu.cores_w;
+            cpu.subs.push_back(su);
+            if (!cpu.power_w.has) cpu.power_w = apu.cores_w;
+        }
+        // Watts are on screen without privileges, so the "needs root" hint
+        // would only be noise.
+        if (cpu.power_w.has) s.power_hint.clear();
     }
 
     // ---- ARM CPU power: Grace ACPI power meter, or Jetson INA rails ----
@@ -5969,7 +6339,16 @@ static void linux_sample(LinuxState& st, Sample& s) {
                         su.power_w = apu.gfx_w;
                         g.subs.push_back(su);
                     }
-                    if (haveP) {
+                    if (haveP && apuCard == &gc && apu.socket_u16) {
+                        // gpu_metrics 2.1 parts (Phoenix, Hawk Point, Rembrandt,
+                        // Raphael / Granite Ridge) carry socket power as a u16 in
+                        // mW, so anything above 65.5 W wraps to a small, plausible
+                        // number - an 8700G at 80 W would read 14 W.
+                        SubUnit su;
+                        su.owner = "GPU" + to_string(gidx);
+                        su.name  = "socket power: firmware field wraps at 65.5 W - not shown";
+                        g.subs.push_back(su);
+                    } else if (haveP) {
                         SubUnit su;
                         su.owner = "GPU" + to_string(gidx);
                         su.name  = "socket power, PPT (not the GPU alone)";
@@ -6019,7 +6398,10 @@ static void linux_sample(LinuxState& st, Sample& s) {
                 if (rd_opt_ll(gc.hwmon + "/fan1_input", fan) && fan.v > 0) {
                     SubUnit su;
                     su.owner = "GPU" + to_string(gidx);
-                    su.name  = sfmt("fan %.0f RPM", fan.v);
+                    Opt fmax;
+                    su.name  = rd_opt_ll(gc.hwmon + "/fan1_max", fmax) && fmax.v > 0
+                             ? sfmt("fan %.0f RPM (max %.0f)", fan.v, fmax.v)
+                             : sfmt("fan %.0f RPM", fan.v);
                     g.subs.push_back(su);
                 }
             }
@@ -6047,6 +6429,67 @@ static void linux_sample(LinuxState& st, Sample& s) {
                     su.name  = "performance level: " + lvl;
                     g.subs.push_back(su);
                 }
+            }
+            // ---- more world-readable amdgpu detail (all 0444 / 0644) ----
+            {
+                auto add = [&](const string& name, Opt util = Opt(), Opt clk = Opt(), Opt pw = Opt()) {
+                    SubUnit su; su.owner = "GPU" + to_string(gidx); su.name = name;
+                    su.util_pct = util; su.clock_mhz = clk; su.power_w = pw;
+                    g.subs.push_back(su);
+                };
+                string vb;
+                if (rd_str(gc.dev_path + "/vbios_version", vb) && !vb.empty() && g.firmware_ver.empty())
+                    g.firmware_ver = "VBIOS " + vb;
+                // Video engine (VCN) busy: GC 11.5 (Strix Halo) and GC 12 (RDNA4).
+                Opt vcn;
+                if (rd_opt_ll(gc.dev_path + "/vcn_busy_percent", vcn) && vcn.v >= 0 && vcn.v <= 100)
+                    add("engine vcn (video)", vcn);
+                if (!gc.hwmon.empty()) {
+                    // Memory clock (Hz) and core voltage (mV).
+                    Opt mclk;
+                    if (rd_opt_ll(gc.hwmon + "/freq2_input", mclk, 1e-6) && mclk.v > 0) {
+                        string lbl = "memory clock";
+                        rd_str(gc.hwmon + "/freq2_label", lbl);
+                        add(lbl == "mclk" ? "memory clock" : lbl, Opt(), mclk);
+                    }
+                    Opt mv;
+                    if (rd_opt_ll(gc.hwmon + "/in0_input", mv) && mv.v > 0 && mv.v < 2000)
+                        add(sfmt("core voltage (vddgfx) %.0f mV", mv.v));
+                    // Board power-limit range: the cap the user may set, default
+                    // shown separately above.  Discrete boards only - on an APU
+                    // the driver hides these (and power1 is the socket).
+                    Opt cmin, cmax;
+                    if (gc.discrete &&
+                        rd_opt_ll(gc.hwmon + "/power1_cap_min", cmin, 1e-6) &&
+                        rd_opt_ll(gc.hwmon + "/power1_cap_max", cmax, 1e-6) && cmax.v > 0)
+                        add(sfmt("power limit range %.0f-%.0f W", cmin.v, cmax.v));
+                }
+                // Current PCIe link: the '*' line of pp_dpm_pcie (the PCI
+                // current_link_speed file can describe the board's internal
+                // switch, not the slot).
+                if (gc.discrete) {
+                    ifstream f(xr(gc.dev_path + "/pp_dpm_pcie"));
+                    string line;
+                    while (getline(f, line))
+                        if (line.find('*') != string::npos) {
+                            size_t c = line.find(':');
+                            string t = trim(line.substr(c == string::npos ? 0 : c + 1));
+                            if (!t.empty() && t.back() == '*') t = trim(t.substr(0, t.size() - 1));
+                            // "32.0GT/s, x16 2250Mhz": speed and width only; the
+                            // trailing figure is the link controller clock.
+                            size_t comma = t.find(',');
+                            if (comma != string::npos) {
+                                string sp = trim(t.substr(0, comma)), rest = trim(t.substr(comma + 1));
+                                size_t sp2 = rest.find(' ');
+                                t = sp + " " + (sp2 == string::npos ? rest : rest.substr(0, sp2));
+                            }
+                            if (!t.empty()) add("pcie link " + t);
+                            break;
+                        }
+                }
+                string vendor;
+                if (gc.discrete && rd_str(gc.dev_path + "/mem_info_vram_vendor", vendor) && !vendor.empty())
+                    add("vram vendor: " + vendor);
             }
             s.devices.push_back(g);
             gidx++;
@@ -7690,7 +8133,7 @@ static void render_table(FILE* o, const Sample& s, bool show_subs, VersionsMode 
     } else {
         // Two lines, five slots:
         //
-        //   XPU-TOP 0.6.3        Linux - nvidia 580.95.05             CUDA 13.3
+        //   XPU-TOP 0.6.4        Linux - nvidia 580.95.05             CUDA 13.3
         //   5 devices / Ubuntu 24.04.3 LTS - kernel 6.14.0-32   Copyright 2026 ...
         //
         // Line 1 is what the tool is and what it is talking to: our version, the
@@ -8077,7 +8520,7 @@ static void print_help(FILE* o) {
 "DRIVER / FIRMWARE VERSIONS  (shown in the table header, --no-versions hides it)\n"
 "  The header is two lines: what the tool is and what it is talking to, then\n"
 "  what it found and what it is running on.\n"
-"    XPU-TOP 0.6.3        Linux - nvidia 580.95.05                    CUDA 13.0\n"
+"    XPU-TOP 0.6.4        Linux - nvidia 580.95.05                    CUDA 13.0\n"
 "    3 devices / Ubuntu 24.04.3 LTS - kernel 6.14.0-32   Copyright 2026 Circulus Inc\n"
 "  The right-hand slot names the compute runtime that belongs to THIS machine's\n"
 "  GPU - CUDA on NVIDIA, ROCm on AMD, Level Zero on Intel - so only the one that\n"
@@ -8142,6 +8585,19 @@ static void print_help(FILE* o) {
 "               the GFX-only figure from gpu_metrics 3.0 (Ryzen AI 300 and\n"
 "               later), or N/A.  Memory: the larger of GTT and the VRAM carveout\n"
 "               takes the row, the other is listed - the pools are never summed.\n"
+"  APU watts    WITHOUT root: gpu_metrics is world-readable, so the CPU row\n"
+"  (no root)    takes the APU package power (cores + GPU + NPU + SoC, the\n"
+"               scope of Intel's RAPL package) on Ryzen AI 300 / Strix Halo /\n"
+"               Krackan, with a cores-only estimate beside it.  Phoenix, Hawk\n"
+"               Point and Rembrandt (gpu_metrics 2.1) give per-core power and\n"
+"               temperature only.  Their socket power is a 16-bit mW field that\n"
+"               wraps at 65.5 W (an 8700G at 80 W would read 14 W), so it is\n"
+"               not shown.  Desktop Ryzen without an iGPU has no unprivileged\n"
+"               power source at all: use CAP_PERFMON or root.\n"
+"  Radeon       also, all world-readable: VBIOS (firmware column), memory clock,\n"
+"  detail       core voltage, power-limit range, fan max, video engine busy,\n"
+"               PCIe link (from pp_dpm_pcie), VRAM vendor; k10temp per-CCD\n"
+"               temperatures on Ryzen 7000/9000, Threadripper and EPYC.\n"
 "  ROCm         the AMD counterpart to CUDA and Level Zero, read from a FILE and\n"
 "               never a dlopen: /opt/rocm/.info/version (rocm-core, mode 0644),\n"
 "               then $ROCM_PATH, then the ROCm 10 per-release core-X.Y/ layout,\n"
@@ -8197,6 +8653,14 @@ static void print_help(FILE* o) {
 "               power GetPowerUsage with GetEnforcedPowerLimit as the cap - the\n"
 "               same figure nvidia-smi prints after the slash; clocks\n"
 "               GetClockInfo(SM/MEM); fan GetFanSpeed.  All unprivileged.\n"
+"  Detail       also unprivileged, each shown only where the GPU supports it:\n"
+"               VBIOS (firmware column); architecture, CUDA cores, bus width;\n"
+"               P-state and why the clocks are limited (power cap, thermal,\n"
+"               HW slowdown ...); interval-average power from the energy\n"
+"               counter; power-limit default and range; slowdown / shutdown\n"
+"               temperatures; memory temperature (HBM parts); PCIe link and\n"
+"               traffic; encoder / decoder / JPEG / OFA busy; every fan; ECC and\n"
+"               remapped rows; Grace module power (CPU+GPU+memory).\n"
 "  Windows      DXGI stays authoritative for adapter identity and PDH for the\n"
 "               per-engine breakdown; NVML supplies watts, the cap, die\n"
 "               temperature and board clocks, which WDDM has no interface for.\n"
@@ -8409,7 +8873,7 @@ static void print_help(FILE* o) {
 "    \"power\" PMU (energy-pkg, energy-gpu), which needs only CAP_PERFMON or\n"
 "    kernel.perf_event_paranoid <= 0.  xpu-top opens those automatically when\n"
 "    the sysfs counters are closed.  Grant it once, to this binary only:\n"
-"      sudo setcap cap_perfmon+ep \"$(command -v xpu-top)\"   # or install.sh --perfmon\n"
+"      sudo setcap cap_perfmon+ep \"$(command -v xpu-top)\"   # install.sh does this\n"
 "    (re-run after every reinstall; ignored on nosuid mounts), or system-wide:\n"
 "      sudo sysctl -w kernel.perf_event_paranoid=0\n"
 "  * Linux GPU power cap: taken from hwmon power1_max (card sustained PL1).  A\n"
