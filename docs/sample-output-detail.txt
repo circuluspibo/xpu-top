@@ -1,6 +1,12 @@
 +---------------------------------------------------------------------------------------------+
-| XPU-TOP 0.6.0             Linux - xe 1.1.0                                Level Zero 1.28.6 |
+| XPU-TOP 0.6.3             Linux - xe 1.1.0                                Level Zero 1.28.6 |
 | 5 devices / Ubuntu 25.10 - kernel 6.17.0-41-generic             Copyright 2026 Circulus Inc |
++---------------------------------------------------------------------------------------------+
+| GPU Driver: xe 1.1.0                    (Intel Xe2 Graphics)                                |
+|   GPU Firmware: GuC 70.44.1  HuC 8.5.4                                                      |
+| NPU Driver: intel_vpu 1.35.0            FW: ARL_CLIENT_SILICON build 1.19.0                 |
+| Level Zero: loader 1.28.6           GPU 1.15.38646              NPU 1.35.0                  |
+| CPU Microcode: 0x114                                                                        |
 |---------------------------------------------+-----------------------+-----------------------|
 | Idx  Name                               Type|Clk Cur /  Clk Max MHz |Mem Use /  Mem Tot MiB |
 |      Temp        Power:Use /          Cap   |      Utilization      |Util%  Driver          |

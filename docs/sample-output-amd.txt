@@ -1,5 +1,5 @@
 +---------------------------------------------------------------------------------------------+
-| XPU-TOP 0.6.0             Linux - amdgpu 3.61.0                                  ROCm 6.4.1 |
+| XPU-TOP 0.6.3             Linux - amdgpu 3.61.0                                  ROCm 6.4.1 |
 | 4 devices / Ubuntu 25.10 - kernel 6.17.0-41-generic             Copyright 2026 Circulus Inc |
 |---------------------------------------------+-----------------------+-----------------------|
 | Idx  Name                               Type|Clk Cur /  Clk Max MHz |Mem Use /  Mem Tot MiB |
@@ -16,8 +16,8 @@
 |   1  AMD Radeon 890M                    GPU |    800 /     2900 MHz |    612 /    15756 MiB |
 |       48C             8.4W /          N/A   | [#------------------] |   4%  amdgpu          |
 +---------------------------------------------+-----------------------+-----------------------+
-|   0  AMD Ryzen AI NPU (XDNA2)           NPU |    N/A /      N/A MHz |    N/A /      N/A MiB |
-|       N/A              N/A /          N/A   | [        N/A        ] |  N/A  amdxdna         |
+|   0  AMD Strix NPU                      NPU |    N/A /      N/A MHz |    N/A /      N/A MiB |
+|       N/A             1.8W /          N/A   | [#####--------------] |  25%  amdxdna         |
 +---------------------------------------------+-----------------------+-----------------------+
 +---------------------------------------------------------------------------------------------+
 | CPU Core Utilization (%)  -  24 logical processors  (8 P-core, 16 E-core)                   |
@@ -31,17 +31,21 @@
 | Device   Unit                                                 Util%       Clock       Power |
 |=============================================================================================|
 | CPU      rapl:package-0                                         N/A         N/A     21.60 W |
-| CPU      rapl:core                                              N/A         N/A     14.20 W |
+| CPU      rapl:core (one core only)                              N/A         N/A      1.80 W |
 | GPU0     pci 0000:03:00.0  (discrete)                           N/A         N/A         N/A |
 | GPU0     memory controller busy                                61.4         N/A         N/A |
 | GPU0     board default power cap                                N/A         N/A    300.00 W |
 | GPU0     temp junction 79C                                      N/A         N/A         N/A |
 | GPU0     temp mem 72C                                           N/A         N/A         N/A |
 | GPU0     fan 1840 RPM                                           N/A         N/A         N/A |
-| GPU0     pcie bandwidth 2914 MiB/s                              N/A         N/A         N/A |
+| GPU0     pcie bandwidth <= 2914 MiB/s (last 1 s)                N/A         N/A         N/A |
 | GPU0     performance level: auto                                N/A         N/A         N/A |
 | GPU1     pci 0000:c5:00.0  (integrated)                         N/A         N/A         N/A |
+| GPU1     GTT 612 / 15756 MiB (separate pool)                    N/A         N/A         N/A |
+| GPU1     VRAM carveout 402 / 512 MiB (separate pool)            N/A         N/A         N/A |
+| GPU1     power: GFX only (gpu_metrics)                          N/A         N/A      8.40 W |
+| GPU1     socket power, PPT (not the GPU alone)                  N/A         N/A     31.20 W |
 | GPU1     performance level: auto                                N/A         N/A         N/A |
-| NPU0     utilization: amdxdna exposes it only via t             N/A         N/A         N/A |
-| NPU0     power: no NPU energy counter exists in the             N/A         N/A         N/A |
+| NPU0     accel0 (APU gpu_metrics; target clock)                25.0    1810 MHz      1.80 W |
+| NPU0     runtime_status: active                                 N/A         N/A         N/A |
 +---------------------------------------------------------------------------------------------+

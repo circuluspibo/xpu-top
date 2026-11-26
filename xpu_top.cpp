@@ -12,9 +12,11 @@
 //  ---------------------------------------------------------------------
 //  DATA SOURCES
 //  ---------------------------------------------------------------------
-//  Linux (validated against Ubuntu 24.04, kernel 6.8 / 6.11 / 6.14):
+//  Linux (checked against Ubuntu 24.04 - GA 6.8, HWE 6.17 and 7.0 - and
+//  Ubuntu 26.04 - kernel 7.0, g++ 15, clang 21, glibc 2.43; a binary needs
+//  glibc 2.38+, so it runs on 24.04 and 26.04 but not 22.04):
 //    CPU util      /proc/stat
-//    CPU clock     /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq
+//    CPU clock     cpufreq cpuinfo_avg_freq | scaling_cur_freq (N/A on idle cores)
 //                  /sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq
 //    CPU temp      /sys/class/hwmon/hwmon*/  (coretemp / k10temp) or
 //                  /sys/class/thermal/thermal_zone*/  (x86_pkg_temp)
@@ -29,10 +31,10 @@
 //    GPU memory    xe   : .../tile*/physical_vram_size_bytes, mem_info_vram_used
 //                  i915 : .../device/mem_info_vram_total, mem_info_vram_used
 //                  iGPU has no dedicated VRAM -> reported as N/A (shares system RAM)
-//    GPU power     .../device/hwmon/hwmon*/power1_average | energy1_input   (dGPU)
+//    GPU power     .../device/hwmon/hwmon*/power1_average | energy1/2_input (dGPU)
 //                  RAPL "uncore" domain                                     (iGPU)
 //    GPU temp      .../device/hwmon/hwmon*/temp*_input
-//    NPU           /sys/class/accel/accel*/  (ivpu driver, kernel 6.10+)
+//    NPU           /sys/class/accel/accel*/  (ivpu driver; busy counter kernel 6.11+)
 //                  util from npu_busy_time_us delta; clock/power via hwmon when present
 //    Device names  /usr/share/hwdata/pci.ids  or  /usr/share/misc/pci.ids (optional),
 //                  with a compiled-in table as the fallback
@@ -77,7 +79,7 @@
 //  Build: ./build.sh   (Linux)   |   build.bat   (Windows)
 // ============================================================================
 
-#define XPU_TOP_VERSION   "0.6.0"
+#define XPU_TOP_VERSION   "0.6.3"
 #define XPU_TOP_NAME      "XPU-TOP"
 #define XPU_TOP_COPYRIGHT "Copyright 2026 Circulus Inc"
 
@@ -111,6 +113,7 @@
 #include <chrono>
 #include <fstream>
 #include <sstream>
+#include <iterator>
 #include <iostream>
 
 #ifdef _WIN32
@@ -143,6 +146,7 @@
   #endif
 #else
   #include <dirent.h>
+  #include <sys/utsname.h>
   #include <unistd.h>
   #include <time.h>
   #include <fcntl.h>
@@ -298,6 +302,9 @@ struct Sample {
     vector<Device>  devices;
 };
 
+// --engines: opt in to the Linux xe per-engine PMU (it holds the GT awake).
+static bool g_xe_engines = false;
+
 // ============================================================================
 //  Small string helpers
 // ============================================================================
@@ -382,13 +389,15 @@ static vector<string> detect_core_types_amd(int ncpu) {
     set<int> seen;
     for (int i = 0; i < ncpu; i++) {
         uint32_t t = 0xFFFFFFFFu;
-        with_cpu_pinned(i, [&]() {
+        bool pinned = with_cpu_pinned(i, [&]() {
             uint32_t q[4];
             if (cpuid_at(0x80000026, 0, q)) t = q[1] >> 28;
         });
+        if (!pinned) return {};      // all or nothing, as on the Intel path
         if (t == 0)      { types[(size_t)i] = "P";    seen.insert(0); }
         else if (t == 1) { types[(size_t)i] = "E";    seen.insert(1); }
         else if (t == 2) { types[(size_t)i] = "LP-E"; seen.insert(2); }
+        else return {};
     }
     if (seen.size() < 2) return {};             // every core the same class
     return types;
@@ -538,6 +547,16 @@ static string xr(const string& p) {
 static inline const string& xr(const string& p) { return p; }
 #endif
 
+// Running kernel >= maj.min, from uname.  Only used where an interface's
+// MEANING changed between versions, never to guess whether a file exists.
+static bool kernel_at_least(int maj, int min) {
+    struct utsname u;
+    if (uname(&u) != 0) return false;
+    int a = 0, b = 0;
+    if (sscanf(u.release, "%d.%d", &a, &b) != 2) return false;
+    return a > maj || (a == maj && b >= min);
+}
+
 static bool dir_exists(const string& p_) {
     const string p = xr(p_);
     DIR* d = opendir(p.c_str());
@@ -642,20 +661,37 @@ static void pci_ids_of(const string& devPath, string& vendor4, string& device4) 
 // pci.ids device strings look like "Meteor Lake-P [Intel Arc Graphics]".
 // The bracketed part is the marketing name, which is both shorter and the one
 // users recognise, so it wins when present.
+// pci.ids writes a marketing alias in brackets after the codename:
+//   "Panther Lake [Arc B390]"        -> "Arc B390"          the alias names the part
+//   "Panther Lake [Intel Graphics]"  -> "Panther Lake Graphics"
+// An alias with no digit in it names no model - "Intel Graphics" is shared by nine
+// generations of silicon - so the codename in front of it is the more useful half and is
+// kept.  Same rule the compiled-in tables are generated with, so both paths agree.
 static string prefer_bracketed(const string& s) {
     size_t a = s.find('[');
     size_t b = s.rfind(']');
-    if (a != string::npos && b != string::npos && b > a + 1) {
-        string inner = trim(s.substr(a + 1, b - a - 1));
-        if (!inner.empty()) return inner;
-    }
-    return s;
+    if (a == string::npos || b == string::npos || b <= a + 1) return s;
+    string inner = trim(s.substr(a + 1, b - a - 1));
+    if (inner.empty()) return s;
+
+    string bare = inner;                       // drop a leading vendor word
+    for (const char* v : { "Intel ", "AMD ", "NVIDIA ", "ATI " })
+        if (bare.rfind(v, 0) == 0) { bare = bare.substr(strlen(v)); break; }
+
+    bool hasModel = false;
+    for (char c : bare) if (isdigit((unsigned char)c)) { hasModel = true; break; }
+    if (hasModel) return inner;
+
+    string prefix = trim(s.substr(0, a));
+    if (prefix.empty() || bare.empty()) return inner;
+    return prefix + " " + bare;
 }
 
 static string vendor_pretty(const string& vendor4) {
     if (vendor4 == "8086") return "Intel";
     if (vendor4 == "10de") return "NVIDIA";
     if (vendor4 == "1002") return "AMD";
+    if (vendor4 == "1022") return "AMD";      // AMD host functions, incl. the XDNA NPU
     return "PCI " + vendor4;
 }
 
@@ -675,6 +711,18 @@ static string hwmon_under(const string& base, const string& wantName = "") {
         if (rd_str(p + "/name", nm) && nm == wantName) return p;
     }
     return first;
+}
+
+// Every hwmon with this exact name - one per socket for amd_hsmp_hwmon.
+static vector<string> hwmons_named(const string& want) {
+    vector<string> out;
+    const string base = "/sys/class/hwmon";
+    if (!dir_exists(base)) return out;
+    for (auto& n : list_dir(base)) {
+        string nm;
+        if (rd_str(base + "/" + n + "/name", nm) && nm == want) out.push_back(base + "/" + n);
+    }
+    return out;
 }
 
 // Finds /sys/class/hwmon/hwmonN whose "name" matches one of the given names.
@@ -786,6 +834,7 @@ struct NvmlLib {
     int (*DeviceGetClockInfo)(NvmlDevice, int, unsigned int*) = nullptr;
     int (*DeviceGetMaxClockInfo)(NvmlDevice, int, unsigned int*) = nullptr;
     int (*DeviceGetFanSpeed)(NvmlDevice, unsigned int*) = nullptr;
+    int (*DeviceGetMigMode)(NvmlDevice, unsigned int*, unsigned int*) = nullptr;
     int (*DeviceGetPciInfo)(NvmlDevice, NvmlPciInfo*) = nullptr;
     int (*SystemGetDriverVersion)(char*, unsigned int) = nullptr;
     int (*SystemGetNVMLVersion)(char*, unsigned int) = nullptr;
@@ -798,7 +847,9 @@ struct NvmlLib {
         return h ? dlsym(h, n) : nullptr;
 #endif
     }
-    // Highest version first, walking down; NVIDIA never removes an old symbol.
+    // Highest version first, walking down.  Symbols CAN go away:
+    // nvmlDeviceGetTemperature is slated for removal in CUDA 14, so every
+    // pointer may be null and every caller checks.
     void* sym(const char* a, const char* b = nullptr, const char* c = nullptr) {
         void* p = raw(a);
         if (!p && b) p = raw(b);
@@ -826,6 +877,7 @@ struct NvmlLib {
             "libnvidia-ml.so.1",
             "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
             "/usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1",   // DGX Spark, Jetson Thor
+            "/usr/lib/aarch64-linux-gnu/nvidia/libnvidia-ml.so.1",   // JetPack layout
             "/usr/lib64/libnvidia-ml.so.1",
             "/usr/lib/nvidia/libnvidia-ml.so.1",
         };
@@ -857,6 +909,7 @@ struct NvmlLib {
         *(void**)&DeviceGetClockInfo         = sym("nvmlDeviceGetClockInfo");
         *(void**)&DeviceGetMaxClockInfo      = sym("nvmlDeviceGetMaxClockInfo");
         *(void**)&DeviceGetFanSpeed          = sym("nvmlDeviceGetFanSpeed");
+        *(void**)&DeviceGetMigMode           = sym("nvmlDeviceGetMigMode");
         *(void**)&DeviceGetPciInfo           = sym("nvmlDeviceGetPciInfo_v3", "nvmlDeviceGetPciInfo_v2");
         *(void**)&SystemGetDriverVersion     = sym("nvmlSystemGetDriverVersion");
         *(void**)&SystemGetNVMLVersion       = sym("nvmlSystemGetNVMLVersion");
@@ -899,6 +952,7 @@ struct NvGpu {
     string       name, bus_id;
     unsigned int pci_dev_id = 0;    // (device << 16) | vendor, as NVML packs it
     bool         claimed    = false; // already matched to a DXGI adapter
+    bool         shared_bus = false; // another handle reports the same PCI address
 };
 
 struct NvmlState {
@@ -908,6 +962,15 @@ struct NvmlState {
 };
 
 static void nvml_init(NvmlState& st) {
+    // NVML 13.5 (CUDA 13.5): with NVML_MPS_DEVICE_ENUMERATION=1 in the
+    // environment, NVML enumerates MPS locality DOMAINS instead of GPUs.  Each
+    // reports its own slice of memory under the parent card's PCI address, so
+    // a slice would print as the card's VRAM.  A monitor wants physical GPUs.
+#if IS_WINDOWS
+    _putenv("NVML_MPS_DEVICE_ENUMERATION=");
+#else
+    unsetenv("NVML_MPS_DEVICE_ENUMERATION");
+#endif
     if (!st.lib.load()) return;
     NvmlLib& L = st.lib;
 
@@ -945,9 +1008,31 @@ static void nvml_init(NvmlState& st) {
             // NVML prints an 8-hex-digit domain; sysfs and lspci use 4.
             if (g.bus_id.size() > 4 && g.bus_id.compare(0, 4, "0000") == 0)
                 g.bus_id = g.bus_id.substr(4);
+            for (auto& ch : g.bus_id) ch = (char)tolower((unsigned char)ch);   // sysfs spelling
         }
         st.gpus.push_back(g);
     }
+    // Backstop for the same case (or any future partitioned view): two
+    // handles on one PCI address are not two GPUs, and neither one's memory
+    // or utilization is the card's.
+    for (auto& a : st.gpus)
+        for (auto& b : st.gpus)
+            if (&a != &b && !a.bus_id.empty() && a.bus_id == b.bus_id) a.shared_bus = true;
+}
+
+// NVML documents NOT_SUPPORTED for the memory query only on integrated
+// (SoC) GPUs.  The error code alone is not enough to hand a GPU the host's
+// RAM: MIG, vGPU and future drivers can return it too.  So the unified-memory
+// substitution is limited to the GPUs known to share the CPU's pool -
+// GB10 / GB20B (DGX Spark and partner boxes, N1X) and GB10B (Jetson Thor).
+static bool nvml_is_integrated(unsigned device_id) {
+    static const unsigned IDS[] = { 0x2e02, 0x2e12, 0x2e03, 0x2e06, 0x2e13, 0x2e2a, // GB10 / GB20B
+                                    0x2b00, 0x3400 };                         // GB10B (Thor)
+    for (unsigned id : IDS) if (id == device_id) return true;
+    // Deliberately NOT "any GPU on a Tegra device tree": IGX Orin / IGX Thor
+    // pair the SoC with a PCIe RTX card, and that card must never be handed
+    // the host's RAM.
+    return false;
 }
 
 // Fills one Device from an NVML handle.  Anything NVML declines to answer stays
@@ -974,7 +1059,26 @@ static void nvml_fill_device(NvmlState& st, const NvGpu& g, Device& out, int idx
         }
     }
 
-    if (L.DeviceGetUtilizationRates) {
+    // MIG: NVML reports no whole-GPU utilization while instances exist, and
+    // the whole-GPU memory query needs privileges.  The N/As are correct;
+    // this line says why.
+    if (L.DeviceGetMigMode) {
+        unsigned int cur = 0, pend = 0;
+        if (L.DeviceGetMigMode(g.dev, &cur, &pend) == NVML_OK && cur == 1) {
+            SubUnit su;
+            su.owner = "GPU" + to_string(idx);
+            su.name  = "MIG enabled: no whole-GPU utilization in NVML";
+            out.subs.push_back(su);
+        }
+    }
+
+    if (g.shared_bus) {
+        SubUnit su;
+        su.owner = "GPU" + to_string(idx);
+        su.name  = "partitioned view: whole-card memory and util not reported";
+        out.subs.push_back(su);
+    }
+    if (L.DeviceGetUtilizationRates && !g.shared_bus) {
         NvmlUtilization u;
         if (L.DeviceGetUtilizationRates(g.dev, &u) == NVML_OK) {
             out.util_pct.set((double)u.gpu);
@@ -992,9 +1096,9 @@ static void nvml_fill_device(NvmlState& st, const NvGpu& g, Device& out, int idx
     // NO_PERMISSION or a lost GPU means "the answer is unknown".  Substituting
     // system RAM for the second case would hand a discrete card the host's RAM
     // as its VRAM.
-    bool haveMem = false;
+    bool haveMem = g.shared_bus;     // shared bus: skip the queries, leave N/A
     int  memRc   = NVML_NOT_SUPPORTED;
-    if (L.DeviceGetMemoryInfoV2) {
+    if (L.DeviceGetMemoryInfoV2 && !g.shared_bus) {
         NvmlMemoryV2 m;
         memset(&m, 0, sizeof(m));
         m.version = NVML_MEMORY_V2;
@@ -1028,7 +1132,7 @@ static void nvml_fill_device(NvmlState& st, const NvGpu& g, Device& out, int idx
     msu.owner = "GPU" + to_string(idx);
     if (haveMem) {
         out.mem_kind = "Dedicated";
-    } else if (memRc == NVML_NOT_SUPPORTED) {
+    } else if (memRc == NVML_NOT_SUPPORTED && nvml_is_integrated(g.pci_dev_id >> 16)) {
         // GB10 (DGX Spark), Jetson Thor: the GPU is integrated, has no
         // framebuffer, and shares one pool with the CPU, so NVML declines the
         // query by design.  That pool IS the GPU's memory, so the row shows
@@ -1045,6 +1149,7 @@ static void nvml_fill_device(NvmlState& st, const NvGpu& g, Device& out, int idx
         // already had (DXGI and PDH on Windows) rather than substituting the
         // host's RAM for a discrete card's VRAM.
         msu.name = memRc == NVML_NO_PERMISSION ? "memory: NVML query needs permission"
+                 : memRc == NVML_NOT_SUPPORTED ? "memory: not reported by NVML"
                                                : "memory: NVML query failed";
         out.subs.push_back(msu);
     }
@@ -1221,7 +1326,8 @@ static DrmIdent drm_ident(const string& devnode) {
 // only frequency, and i915 has never had mem_info_vram_*.  The only supported
 // interface is a query ioctl on the render node, which needs no root for the
 // total.  "used" is gated on CAP_PERFMON in both drivers:
-//   xe   - zeroes the field for unprivileged callers   (xe_query.c)
+//   xe   - zeroes the field for unprivileged callers   (xe_query.c, 6.12-6.17;
+//          filled for everyone from 6.18, so a non-zero value is always real)
 //   i915 - returns unallocated_size == probed_size     (i915_query.c)
 // so an unprivileged process cannot distinguish "empty" from "not allowed".
 
@@ -1285,7 +1391,8 @@ static VramInfo query_vram_xe(int fd) {
         if (r->used > 0) anyUsed = true;
     }
     if (anyVram && total > 0) vi.total_mib.set((double)total / (1024.0 * 1024.0));
-    if (anyUsed || (anyVram && geteuid() == 0)) {
+    // 6.18+ fills "used" for every caller, so a zero there is a real zero.
+    if (anyUsed || (anyVram && (geteuid() == 0 || kernel_at_least(6, 18)))) {
         vi.used_mib.set((double)used / (1024.0 * 1024.0));
         vi.used_privileged = true;
     }
@@ -1366,85 +1473,123 @@ static const char* pci_table_lookup(const PciName* t, size_t n, uint16_t id) {
     return nullptr;
 }
 
-// ---- curated: for rows upstream pci.ids still leaves generic ---------------
+// ---- curated: ONLY where upstream pci.ids is missing an ID or names it worse ----------
+//
+// Invariant: every entry here has been checked against the generated table above.  A guess
+// that upstream contradicts is worse than useless - upstream named the Panther Lake b08x
+// block Arc B370/B390 while a hand-written "Arc Graphics (Panther Lake)" sat in front of it
+// and hid that.  If upstream gains a better name for one of these, delete the row.
 static const PciName INTEL_GPU_NEW[] = {
-    // Battlemage - BMG-G21
-    {0xe202,"Arc Graphics (BMG-G21)"}, {0xe209,"Arc Graphics (BMG-G21)"},
-    {0xe20b,"Arc B580"},               {0xe20c,"Arc B570"},
-    {0xe20d,"Arc Graphics (BMG-G21)"}, {0xe210,"Arc Graphics (BMG-G21)"},
-    {0xe211,"Arc Pro B60"},            {0xe212,"Arc Pro B50"},
-    {0xe215,"Arc Graphics (BMG-G21)"}, {0xe216,"Arc Graphics (BMG-G21)"},
-    // Battlemage - BMG-G31
-    {0xe220,"Arc Graphics (BMG-G31)"}, {0xe221,"Arc Graphics (BMG-G31)"},
-    {0xe222,"Arc Pro B65"},            {0xe223,"Arc Pro B70"},
-    // Panther Lake (Core Ultra series 3)
-    {0xb080,"Arc Graphics (Panther Lake)"}, {0xb081,"Arc Graphics (Panther Lake)"},
-    {0xb082,"Arc Graphics (Panther Lake)"}, {0xb083,"Arc Graphics (Panther Lake)"},
-    {0xb084,"Arc Graphics (Panther Lake)"}, {0xb085,"Arc Graphics (Panther Lake)"},
-    {0xb086,"Arc Graphics (Panther Lake)"}, {0xb087,"Arc Graphics (Panther Lake)"},
-    {0xb08f,"Arc Graphics (Panther Lake)"}, {0xb090,"Arc Graphics (Panther Lake)"},
-    {0xb0a0,"Arc Graphics (Panther Lake)"}, {0xb0b0,"Arc Graphics (Panther Lake)"},
-    {0xfd80,"Arc Graphics (Panther Lake)"}, {0xfd81,"Arc Graphics (Panther Lake)"},
-    // Lunar Lake / Arrow Lake
-    {0x6420,"Arc Graphics 130V/140V"},  {0x64a0,"Arc Graphics 130V/140V"},
-    {0x64b0,"Arc Graphics 130V/140V"},  {0x7d67,"Arrow Lake-S Graphics"},
-    {0xb640,"Arrow Lake-H Graphics"},   {0x7d41,"Arrow Lake-U Graphics"},
-    {0x7d51,"Arc Pro 130T/140T"},       {0x7dd1,"Arrow Lake-P Graphics"},
+    // Not in upstream pci.ids; named by Intel's compute-runtime (2bb965329d).
+    {0xe209,"Arc B580"},
+    // Panther Lake-H: kernel 7.4 (aee2d33da882) and compute-runtime; not in pci.ids yet.
+    {0xb0a1,"Panther Lake Graphics"},
+    // NPUs upstream lacks or names only by series (kernel drivers/accel/ivpu/ivpu_drv.h).
+    {0xfd3e,"Wildcat Lake NPU"},                // PCI_DEVICE_ID_WCL, kernel 6.17
+    {0xd71d,"Nova Lake NPU"},                   // PCI_DEVICE_ID_NVL, kernel 6.19; upstream: "Series 4"
+    // Nova Lake iGPU.  NVL-S is in xe since 6.19 (force_probe until 7.3),
+    // NVL-P since 7.1 and still force_probe; d754-d757 are pci.ids-only so
+    // far.  Upstream carries bare segment tags ("NVL-S") that the generator
+    // skips; no marketing names exist yet.
+    {0xd740,"Nova Lake-S Graphics"}, {0xd741,"Nova Lake-U Graphics"},
+    {0xd742,"Nova Lake-H Graphics"}, {0xd743,"Nova Lake-HX Graphics"},
+    {0xd745,"Nova Lake-HX Graphics"},{0xd74a,"Nova Lake-S Graphics"},
+    {0xd74b,"Nova Lake-S Graphics"},
+    {0xd750,"Nova Lake-P Graphics"}, {0xd751,"Nova Lake-P Graphics"},
+    {0xd752,"Nova Lake-P Graphics"}, {0xd753,"Nova Lake-P Graphics"},
+    {0xd754,"Nova Lake-P Graphics"}, {0xd755,"Nova Lake-P Graphics"},
+    {0xd756,"Nova Lake-P Graphics"}, {0xd757,"Nova Lake-P Graphics"},
+    {0xd75f,"Nova Lake-P Graphics"},
+    // Crescent Island, the Xe3P data-centre inference card.  Upstream: "CRI".
+    {0x674c,"Crescent Island"}, {0x674d,"Crescent Island"}, {0x674e,"Crescent Island"},
+    {0x674f,"Crescent Island"}, {0x6750,"Crescent Island"},
+    // Further CRI IDs from compute-runtime (3563fb54a4, fbaf38fbdb); kernel has
+    // only 674c-6750 so far.  Sold as "Intel GPU D Series"; no per-ID SKU map.
+    {0x6751,"Crescent Island"}, {0x6754,"Crescent Island"}, {0x6755,"Crescent Island"},
+    {0x6756,"Crescent Island"},
 };
 
 static const PciName AMD_GPU_NEW[] = {
-    // RDNA 4
-    {0x7550,"Radeon RX 9070 series"},   {0x7551,"Radeon AI PRO R9700"},
-    {0x7590,"Radeon RX 9060 XT / 9050"},
-    // Zen 5 integrated
-    {0x150e,"Radeon 880M / 890M"},      {0x1114,"Radeon 840M / 860M"},
-    {0x1586,"Radeon 8050S / 8060S"},    {0x13c0,"Radeon Graphics (Granite Ridge)"},
-    {0x1902,"Radeon Graphics (Krackan)"},
+    // pci.ids 2026.11.14 rows newer than the generated table below.
+    {0x1681,"Radeon 660M / 680M"},              // was "Radeon 680M", wrong on 660M parts
+    {0x15bf,"Radeon 740M / 760M / 780M"},       // Phoenix
+    {0x15c8,"Radeon 740M"},                     // Phoenix 2
+    {0x1900,"Radeon 760M / 780M"},              // Hawk Point
+    {0x1901,"Radeon 740M"},                     // Hawk Point 2
+    {0x1902,"Radeon 820M / 840M"},              // Krackan 2 (was a guess, now upstream)
 };
 
-// AMD XDNA NPU, from drivers/accel/amdxdna/amdxdna_pci_drv.c
+// AMD XDNA NPU.  The NPU is a function of the AMD *host* device, vendor 0x1022
+// - not 0x1002 like the GPU.  The die is NOT derivable from the PCI ID: 17f0
+// covers Strix, Strix Halo, Krackan 1/2 and Gorgon Point 1/2/3, and the kernel
+// tells them apart by the AIE2 revision the FIRMWARE reports (npu4_rev_vbnv_tbl),
+// publishing the result in the device's sysfs "vbnv" ("NPU Strix Halo").  So
+// vbnv is read first; this table is only the family fallback, by device ID
+// alone (drivers/accel/amdxdna/amdxdna_pci_drv.c):
+//   1502          npu1   Phoenix / Hawk Point (XDNA)
+//   17f0          npu4-6 XDNA 2 (Ryzen AI 300 and later)
+//   17f2 / 1b0b   npu3   AIE4 physical function (kernel 7.2+)
+//   17f3 / 1b0c   npu3   AIE4 virtual function
+//   17f1 / 1b0a   npu9-11 AIE4 "classic" function (out-of-tree amd/xdna-driver)
+// vbnv die names so far: Strix, Strix Halo, Krackan 1/2, Gorgon Point 1/2/3 and
+// (7.4, AIE2 revision 9) Gorgon Halo.
 static const PciName AMD_NPU_IDS[] = {
-    {0x1502,"Ryzen AI NPU"}, {0x17f0,"Ryzen AI NPU (XDNA2)"},
-    {0x17f2,"Ryzen AI NPU (XDNA2)"}, {0x17f3,"Ryzen AI NPU (XDNA2)"},
-    {0x1b0b,"Ryzen AI NPU"}, {0x1b0c,"Ryzen AI NPU"},
+    {0x17f1,"Ryzen AI NPU (AIE4)"},   {0x1b0a,"Ryzen AI NPU (AIE4)"},
+    {0x1502,"Phoenix/Hawk Point NPU (XDNA)"},
+    {0x17f0,"Ryzen AI NPU (XDNA 2)"},
+    {0x17f2,"Ryzen AI NPU (AIE4)"},   {0x1b0b,"Ryzen AI NPU (AIE4)"},
+    {0x17f3,"Ryzen AI NPU (AIE4 VF)"},{0x1b0c,"Ryzen AI NPU (AIE4 VF)"},
 };
 
-// Generated from upstream pci.ids 2026.08.22: the graphics rows for this vendor.
+// "NPU Strix Halo" -> "Strix Halo NPU".  The driver's default strings
+// ("RyzenAI-npu4") name no die and are left to the family table.
+static string amd_npu_name(const string& vbnv, const string& d4) {
+    string v = trim(vbnv);
+    if (v.rfind("NPU ", 0) == 0 && v.size() > 4) return v.substr(4) + " NPU";
+    uint16_t id = (uint16_t)strtoul(d4.c_str(), nullptr, 16);
+    const char* f = pci_table_lookup(AMD_NPU_IDS, sizeof(AMD_NPU_IDS)/sizeof(*AMD_NPU_IDS), id);
+    return f ? string(f) : string();
+}
+
+// Generated from upstream pci.ids 2026.08.22 (graphics rows changed in 2026.09.25 applied): the graphics rows for this vendor.
 // Consulted when the vendor runtime is absent; a name here beats a stale
 // installed /usr/share/hwdata/pci.ids, which can lag new silicon by a year.
+// A bracket alias that names no model ("[Intel Graphics]") is replaced by the
+// codename in front of it, so a Panther Lake iGPU reads "Panther Lake Graphics"
+// rather than a bare "Intel Graphics" shared by nine generations of silicon.
 static const PciName INTEL_GPU_IDS[] = {
-    {0x0042,"Core Processor Integrated Graphics Controller"},
-    {0x0046,"Core Processor Integrated Graphics Controller"},
-    {0x004a,"Core Processor Integrated Graphics Controller"},
-    {0x0102,"2nd Generation Core Processor Family Integrated Graphics Controller"},
-    {0x0106,"2nd Generation Core Processor Family Integrated Graphics Controller"},
-    {0x010a,"Xeon E3-1200 Processor Family Integrated Graphics Controller"},
-    {0x010b,"Xeon E3-1200/2nd Generation Core Processor Family Integrated Graphics"},
-    {0x010e,"Xeon E3-1200/2nd Generation Core Processor Family Integrated Graphics"},
-    {0x0112,"2nd Generation Core Processor Family Integrated Graphics Controller"},
-    {0x0116,"2nd Generation Core Processor Family Integrated Graphics Controller"},
-    {0x0122,"2nd Generation Core Processor Family Integrated Graphics Controller"},
-    {0x0126,"2nd Generation Core Processor Family Integrated Graphics Controller"},
-    {0x0152,"Xeon E3-1200 v2/3rd Gen Core processor Graphics Controller"},
-    {0x015e,"Xeon E3-1200 v2/3rd Gen Core processor Graphics Controller"},
-    {0x016a,"Xeon E3-1200 v2/3rd Gen Core processor Graphics Controller"},
-    {0x0172,"Xeon E3-1200 v2/3rd Gen Core processor Graphics Controller"},
-    {0x0176,"3rd Gen Core processor Graphics Controller"},
-    {0x0402,"Xeon E3-1200 v3/4th Gen Core Processor Integrated Graphics Controller"},
-    {0x0406,"Haswell Integrated Graphics Controller"},
-    {0x040a,"Xeon E3-1200 v3 Processor Integrated Graphics Controller"},
-    {0x0412,"Xeon E3-1200 v3/4th Gen Core Processor Integrated Graphics Controller"},
-    {0x0416,"4th Gen Core Processor Integrated Graphics Controller"},
-    {0x041a,"Xeon E3-1200 v3 Processor Integrated Graphics Controller"},
-    {0x041e,"4th Generation Core Processor Family Integrated Graphics Controller"},
+    {0x0042,"Core Processor Graphics"},
+    {0x0046,"Core Processor Graphics"},
+    {0x004a,"Core Processor Graphics"},
+    {0x0102,"2nd Generation Core Processor Family Graphics"},
+    {0x0106,"2nd Generation Core Processor Family Graphics"},
+    {0x010a,"Xeon E3-1200 Processor Family Graphics"},
+    {0x010b,"Xeon E3-1200/2nd Generation Core Processor Family Graphics"},
+    {0x010e,"Xeon E3-1200/2nd Generation Core Processor Family Graphics"},
+    {0x0112,"2nd Generation Core Processor Family Graphics"},
+    {0x0116,"2nd Generation Core Processor Family Graphics"},
+    {0x0122,"2nd Generation Core Processor Family Graphics"},
+    {0x0126,"2nd Generation Core Processor Family Graphics"},
+    {0x0152,"Xeon E3-1200 v2/3rd Gen Core processor Graphics"},
+    {0x015e,"Xeon E3-1200 v2/3rd Gen Core processor Graphics"},
+    {0x016a,"Xeon E3-1200 v2/3rd Gen Core processor Graphics"},
+    {0x0172,"Xeon E3-1200 v2/3rd Gen Core processor Graphics"},
+    {0x0176,"3rd Gen Core processor Graphics"},
+    {0x0402,"Xeon E3-1200 v3/4th Gen Core Processor Graphics"},
+    {0x0406,"Haswell Graphics"},
+    {0x040a,"Xeon E3-1200 v3 Processor Graphics"},
+    {0x0412,"Xeon E3-1200 v3/4th Gen Core Processor Graphics"},
+    {0x0416,"4th Gen Core Processor Graphics"},
+    {0x041a,"Xeon E3-1200 v3 Processor Graphics"},
+    {0x041e,"4th Generation Core Processor Family Graphics"},
     {0x080d,"Moorestown External Displays"},
-    {0x08cf,"Atom Processor Z2760 Integrated Graphics Controller"},
-    {0x0a06,"Haswell-ULT Integrated Graphics Controller"},
-    {0x0a16,"Haswell-ULT Integrated Graphics Controller"},
-    {0x0a22,"Haswell-ULT Integrated Graphics Controller"},
-    {0x0a26,"Haswell-ULT Integrated Graphics Controller"},
-    {0x0a2a,"Haswell-ULT Integrated Graphics Controller"},
-    {0x0a2e,"Haswell-ULT Integrated Graphics Controller"},
+    {0x08cf,"Atom Processor Z2760 Graphics"},
+    {0x0a06,"Haswell-ULT Graphics"},
+    {0x0a16,"Haswell-ULT Graphics"},
+    {0x0a22,"Haswell-ULT Graphics"},
+    {0x0a26,"Haswell-ULT Graphics"},
+    {0x0a2a,"Haswell-ULT Graphics"},
+    {0x0a2e,"Haswell-ULT Graphics"},
     {0x0b25,"Data Streaming Accelerator (DSA)"},
     {0x0b69,"Data Center GPU Max 1450"},
     {0x0b6e,"Data Center GPU Max 1100C"},
@@ -1456,54 +1601,54 @@ static const PciName INTEL_GPU_IDS[] = {
     {0x0bd9,"Data Center GPU Max 1100"},
     {0x0bda,"Data Center GPU Max 1100"},
     {0x0bdb,"Data Center GPU Max 1100"},
-    {0x0be0,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
-    {0x0be1,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
-    {0x0be2,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
-    {0x0be3,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
-    {0x0be4,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
-    {0x0be5,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
-    {0x0be6,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
-    {0x0be7,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
-    {0x0be8,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
-    {0x0be9,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
-    {0x0bea,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
-    {0x0beb,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
-    {0x0bec,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
-    {0x0bed,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
-    {0x0bee,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
-    {0x0bef,"Atom Processor D2xxx/N2xxx Integrated Graphics Controller"},
+    {0x0be0,"Atom Processor D2xxx/N2xxx Graphics"},
+    {0x0be1,"Atom Processor D2xxx/N2xxx Graphics"},
+    {0x0be2,"Atom Processor D2xxx/N2xxx Graphics"},
+    {0x0be3,"Atom Processor D2xxx/N2xxx Graphics"},
+    {0x0be4,"Atom Processor D2xxx/N2xxx Graphics"},
+    {0x0be5,"Atom Processor D2xxx/N2xxx Graphics"},
+    {0x0be6,"Atom Processor D2xxx/N2xxx Graphics"},
+    {0x0be7,"Atom Processor D2xxx/N2xxx Graphics"},
+    {0x0be8,"Atom Processor D2xxx/N2xxx Graphics"},
+    {0x0be9,"Atom Processor D2xxx/N2xxx Graphics"},
+    {0x0bea,"Atom Processor D2xxx/N2xxx Graphics"},
+    {0x0beb,"Atom Processor D2xxx/N2xxx Graphics"},
+    {0x0bec,"Atom Processor D2xxx/N2xxx Graphics"},
+    {0x0bed,"Atom Processor D2xxx/N2xxx Graphics"},
+    {0x0bee,"Atom Processor D2xxx/N2xxx Graphics"},
+    {0x0bef,"Atom Processor D2xxx/N2xxx Graphics"},
     {0x0cfe,"In-Memory Analytics Accelerator (IAA)"},
-    {0x0d12,"Crystal Well Integrated Graphics Controller"},
-    {0x0d16,"Crystal Well Integrated Graphics Controller"},
+    {0x0d12,"Crystal Well Graphics"},
+    {0x0d16,"Crystal Well Graphics"},
     {0x0d22,"Crystal Well Integrated Iris Pro Graphics 5200"},
-    {0x0d26,"Crystal Well Integrated Graphics Controller"},
-    {0x0d36,"Crystal Well Integrated Graphics Controller"},
+    {0x0d26,"Crystal Well Graphics"},
+    {0x0d36,"Crystal Well Graphics"},
     {0x0f31,"Atom Processor Z36xxx/Z37xxx Series Graphics & Display"},
     {0x1240,"82752 (752) AGP Graphics Accelerator"},
-    {0x1602,"Broadwell-U Integrated Graphics"},
-    {0x1606,"HD Graphics"},
-    {0x160a,"Broadwell-U Integrated Graphics"},
-    {0x160b,"Broadwell-U Integrated Graphics"},
-    {0x160d,"Broadwell-U Integrated Graphics"},
-    {0x160e,"Broadwell-U Integrated Graphics"},
+    {0x1602,"Broadwell-U Graphics"},
+    {0x1606,"Broadwell-U GT1 HD Graphics"},
+    {0x160a,"Broadwell-U Graphics"},
+    {0x160b,"Broadwell-U Graphics"},
+    {0x160d,"Broadwell-U Graphics"},
+    {0x160e,"Broadwell-U Graphics"},
     {0x1612,"HD Graphics 5600"},
     {0x1616,"HD Graphics 5500"},
-    {0x161a,"Broadwell-U Integrated Graphics"},
-    {0x161b,"Broadwell-U Integrated Graphics"},
-    {0x161d,"Broadwell-U Integrated Graphics"},
+    {0x161a,"Broadwell-U Graphics"},
+    {0x161b,"Broadwell-U Graphics"},
+    {0x161d,"Broadwell-U Graphics"},
     {0x161e,"HD Graphics 5300"},
     {0x1622,"Iris Pro Graphics 6200"},
     {0x1626,"HD Graphics 6000"},
     {0x162a,"Iris Pro Graphics P6300"},
     {0x162b,"Iris Graphics 6100"},
-    {0x162d,"Broadwell-U Integrated Graphics"},
-    {0x162e,"Broadwell-U Integrated Graphics"},
-    {0x1632,"Broadwell-U Integrated Graphics"},
-    {0x1636,"Broadwell-U Integrated Graphics"},
-    {0x163a,"Broadwell-U Integrated Graphics"},
-    {0x163b,"Broadwell-U Integrated Graphics"},
-    {0x163d,"Broadwell-U Integrated Graphics"},
-    {0x163e,"Broadwell-U Integrated Graphics"},
+    {0x162d,"Broadwell-U Graphics"},
+    {0x162e,"Broadwell-U Graphics"},
+    {0x1632,"Broadwell-U Graphics"},
+    {0x1636,"Broadwell-U Graphics"},
+    {0x163a,"Broadwell-U Graphics"},
+    {0x163b,"Broadwell-U Graphics"},
+    {0x163d,"Broadwell-U Graphics"},
+    {0x163e,"Broadwell-U Graphics"},
     {0x1902,"HD Graphics 510"},
     {0x1906,"HD Graphics 510"},
     {0x190b,"HD Graphics 510"},
@@ -1523,45 +1668,45 @@ static const PciName INTEL_GPU_IDS[] = {
     {0x193b,"Iris Pro Graphics 580"},
     {0x193d,"Iris Pro Graphics P580"},
     {0x1a12,"Timna CPU Graphics"},
-    {0x22b0,"Atom/Celeron/Pentium Processor x5-E8000/J3xxx/N3xxx Integrated Graphics"},
-    {0x22b1,"Atom/Celeron/Pentium Processor x5-E8000/J3xxx/N3xxx Integrated Graphics"},
-    {0x2572,"82865G Integrated Graphics Controller"},
-    {0x2582,"82915G/GV/910GL Integrated Graphics Controller"},
-    {0x258a,"E7221 Integrated Graphics Controller"},
-    {0x2592,"Mobile 915GM/GMS/910GML Express Graphics Controller"},
-    {0x2772,"82945G/GZ Integrated Graphics Controller"},
-    {0x2776,"82945G/GZ Integrated Graphics Controller"},
-    {0x2780,"82915G/GV/GL/910GL [Grantsdale] Graphics Device"},
-    {0x2782,"82915G Integrated Graphics Controller"},
-    {0x2792,"Mobile 915GM/GMS/910GML Express Graphics Controller"},
-    {0x27a2,"Mobile 945GM/GMS, 943/940GML Express Integrated Graphics Controller"},
-    {0x27a6,"Mobile 945GM/GMS/GME, 943/940GML Express Integrated Graphics Controller"},
-    {0x27ae,"Mobile 945GSE Express Integrated Graphics Controller"},
-    {0x2972,"82946GZ/GL Integrated Graphics Controller"},
-    {0x2973,"82946GZ/GL Integrated Graphics Controller"},
-    {0x2982,"82G35 Express Integrated Graphics Controller"},
-    {0x2983,"82G35 Express Integrated Graphics Controller"},
-    {0x2992,"82Q963/Q965 Integrated Graphics Controller"},
-    {0x2993,"82Q963/Q965 Integrated Graphics Controller"},
-    {0x29a2,"82G965 Integrated Graphics Controller"},
-    {0x29a3,"82G965 Integrated Graphics Controller"},
-    {0x29b2,"82Q35 Express Integrated Graphics Controller"},
-    {0x29b3,"82Q35 Express Integrated Graphics Controller"},
-    {0x29c2,"82G33/G31 Express Integrated Graphics Controller"},
-    {0x29c3,"82G33/G31 Express Integrated Graphics Controller"},
-    {0x29d2,"82Q33 Express Integrated Graphics Controller"},
-    {0x29d3,"82Q33 Express Integrated Graphics Controller"},
-    {0x2a02,"Mobile GM965/GL960 Integrated Graphics Controller (primary)"},
-    {0x2a03,"Mobile GM965/GL960 Integrated Graphics Controller (secondary)"},
-    {0x2a12,"Mobile GME965/GLE960 Integrated Graphics Controller"},
-    {0x2a13,"Mobile GME965/GLE960 Integrated Graphics Controller"},
+    {0x22b0,"Atom/Celeron/Pentium Processor x5-E8000/J3xxx/N3xxx Graphics"},
+    {0x22b1,"Atom/Celeron/Pentium Processor x5-E8000/J3xxx/N3xxx Graphics"},
+    {0x2572,"82865G Graphics"},
+    {0x2582,"82915G/GV/910GL Graphics"},
+    {0x258a,"E7221 Graphics"},
+    {0x2592,"Mobile 915GM/GMS/910GML Express Graphics"},
+    {0x2772,"82945G/GZ Graphics"},
+    {0x2776,"82945G/GZ Graphics"},
+    {0x2780,"82915G/GV/GL/910GL [Grantsdale] Graphics"},
+    {0x2782,"82915G Graphics"},
+    {0x2792,"Mobile 915GM/GMS/910GML Express Graphics"},
+    {0x27a2,"Mobile 945GM/GMS, 943/940GML Express Graphics"},
+    {0x27a6,"Mobile 945GM/GMS/GME, 943/940GML Express Graphics"},
+    {0x27ae,"Mobile 945GSE Express Graphics"},
+    {0x2972,"82946GZ/GL Graphics"},
+    {0x2973,"82946GZ/GL Graphics"},
+    {0x2982,"82G35 Express Graphics"},
+    {0x2983,"82G35 Express Graphics"},
+    {0x2992,"82Q963/Q965 Graphics"},
+    {0x2993,"82Q963/Q965 Graphics"},
+    {0x29a2,"82G965 Graphics"},
+    {0x29a3,"82G965 Graphics"},
+    {0x29b2,"82Q35 Express Graphics"},
+    {0x29b3,"82Q35 Express Graphics"},
+    {0x29c2,"82G33/G31 Express Graphics"},
+    {0x29c3,"82G33/G31 Express Graphics"},
+    {0x29d2,"82Q33 Express Graphics"},
+    {0x29d3,"82Q33 Express Graphics"},
+    {0x2a02,"Mobile GM965/GL960 Graphics (primary)"},
+    {0x2a03,"Mobile GM965/GL960 Graphics (secondary)"},
+    {0x2a12,"Mobile GME965/GLE960 Graphics"},
+    {0x2a13,"Mobile GME965/GLE960 Graphics"},
     {0x2e5b,"Graphics Media Accelerator 500 Graphics"},
-    {0x2e61,"CE Media Processor Video Display Controller"},
+    {0x2e61,"CE Media Processor Video Display"},
     {0x3184,"UHD Graphics 605"},
     {0x3185,"UHD Graphics 600"},
-    {0x3577,"82830M/MG Integrated Graphics Controller"},
-    {0x3582,"82852/855GM Integrated Graphics Device"},
-    {0x358e,"82854 GMCH Integrated Graphics Device"},
+    {0x3577,"82830M/MG Graphics"},
+    {0x3582,"82852/855GM Graphics"},
+    {0x358e,"82854 GMCH Graphics"},
     {0x3e90,"UHD Graphics 610"},
     {0x3e91,"UHD Graphics 630"},
     {0x3e92,"UHD Graphics 630"},
@@ -1579,76 +1724,76 @@ static const PciName INTEL_GPU_IDS[] = {
     {0x3ea8,"Iris Plus Graphics 655"},
     {0x3ea9,"UHD Graphics 620"},
     {0x4100,"Moorestown Graphics and Video"},
-    {0x4108,"Atom Processor E6xx Integrated Graphics Controller"},
-    {0x4109,"Atom Processor E6xx Integrated Graphics Controller"},
-    {0x410a,"Atom Processor E6xx Integrated Graphics Controller"},
-    {0x410b,"Atom Processor E6xx Integrated Graphics Controller"},
-    {0x410c,"Atom Processor E6xx Integrated Graphics Controller"},
-    {0x410d,"Atom Processor E6xx Integrated Graphics Controller"},
-    {0x410e,"Atom Processor E6xx Integrated Graphics Controller"},
-    {0x410f,"Atom Processor E6xx Integrated Graphics Controller"},
+    {0x4108,"Atom Processor E6xx Graphics"},
+    {0x4109,"Atom Processor E6xx Graphics"},
+    {0x410a,"Atom Processor E6xx Graphics"},
+    {0x410b,"Atom Processor E6xx Graphics"},
+    {0x410c,"Atom Processor E6xx Graphics"},
+    {0x410d,"Atom Processor E6xx Graphics"},
+    {0x410e,"Atom Processor E6xx Graphics"},
+    {0x410f,"Atom Processor E6xx Graphics"},
     {0x4511,"Elkhart Lake Gaussian and Neural Accelerator"},
     {0x4555,"UHD Graphics Gen11 16EU"},
     {0x4571,"UHD Graphics Gen11 32EU"},
-    {0x4626,"Alder Lake-P Integrated Graphics Controller"},
-    {0x4628,"UHD Graphics"},
-    {0x462a,"UHD Graphics"},
-    {0x4636,"UHD Graphics"},
-    {0x4638,"UHD Graphics"},
-    {0x463a,"UHD Graphics"},
+    {0x4626,"Alder Lake-P Graphics"},
+    {0x4628,"Alder Lake-UP3 GT2 UHD Graphics"},
+    {0x462a,"AlderLake-P UHD Graphics"},
+    {0x4636,"AlderLake-P UHD Graphics"},
+    {0x4638,"AlderLake-P UHD Graphics"},
+    {0x463a,"AlderLake-P UHD Graphics"},
     {0x464f,"12th Gen Core Processor Gaussian & Neural Accelerator"},
     {0x467e,"GNA Scoring Accelerator"},
     {0x4680,"UHD Graphics 770"},
     {0x4682,"UHD Graphics 730"},
     {0x4688,"UHD Graphics 770"},
-    {0x468a,"UHD Graphics"},
-    {0x468b,"UHD Graphics"},
+    {0x468a,"Alder Lake-S UHD Graphics"},
+    {0x468b,"Alder Lake-S UHD Graphics"},
     {0x4690,"UHD Graphics 770"},
     {0x4692,"UHD Graphics 730"},
     {0x4693,"UHD Graphics 710"},
     {0x46a1,"UHD Graphics"},
-    {0x46a3,"UHD Graphics"},
-    {0x46a6,"Iris Xe Graphics"},
-    {0x46a8,"Iris Xe Graphics"},
-    {0x46aa,"Iris Xe Graphics"},
-    {0x46b0,"Iris Xe Graphics"},
-    {0x46b1,"Iris Xe Graphics"},
-    {0x46b3,"UHD Graphics"},
-    {0x46b6,"Iris Xe Graphics"},
-    {0x46b8,"Iris Xe Graphics"},
-    {0x46ba,"Iris Xe Graphics"},
-    {0x46c1,"Iris Xe Graphics"},
-    {0x46c3,"UHD Graphics"},
-    {0x46d0,"UHD Graphics"},
-    {0x46d1,"UHD Graphics"},
-    {0x46d2,"UHD Graphics"},
-    {0x46d3,"Intel Graphics"},
-    {0x46d4,"Intel Graphics"},
-    {0x4905,"Iris Xe MAX Graphics"},
-    {0x4906,"Iris Xe Pod"},
+    {0x46a3,"Alder Lake-P GT1 UHD Graphics"},
+    {0x46a6,"Alder Lake-P GT2 Iris Xe Graphics"},
+    {0x46a8,"Alder Lake-UP3 GT2 Iris Xe Graphics"},
+    {0x46aa,"Alder Lake-UP4 GT2 Iris Xe Graphics"},
+    {0x46b0,"AlderLake-P Iris Xe Graphics"},
+    {0x46b1,"AlderLake-P Iris Xe Graphics"},
+    {0x46b3,"Alder Lake-UP3 GT1 UHD Graphics"},
+    {0x46b6,"AlderLake-P Iris Xe Graphics"},
+    {0x46b8,"AlderLake-P Iris Xe Graphics"},
+    {0x46ba,"AlderLake-P Iris Xe Graphics"},
+    {0x46c1,"AlderLake-M Iris Xe Graphics"},
+    {0x46c3,"Alder Lake-UP4 GT1 UHD Graphics"},
+    {0x46d0,"Alder Lake-N UHD Graphics"},
+    {0x46d1,"Alder Lake-N UHD Graphics"},
+    {0x46d2,"Alder Lake-N UHD Graphics"},
+    {0x46d3,"Alder Lake-N Graphics"},
+    {0x46d4,"Alder Lake-N Graphics"},
+    {0x4905,"DG1 Iris Xe MAX Graphics"},
+    {0x4906,"DG1 Iris Xe Pod"},
     {0x4907,"Server GPU SG-18M"},
-    {0x4908,"Iris Xe Graphics"},
+    {0x4908,"DG1 Iris Xe Graphics"},
     {0x4909,"Iris Xe MAX 100"},
     {0x4c8a,"UHD Graphics 750"},
     {0x4c8b,"UHD Graphics 730"},
     {0x4c90,"UHD Graphics P750"},
-    {0x4c9a,"UHD Graphics"},
-    {0x4e55,"UHD Graphics"},
-    {0x4e61,"UHD Graphics"},
-    {0x4e71,"UHD Graphics"},
-    {0x4f80,"Intel Xe Graphics"},
-    {0x4f81,"Intel Xe Graphics"},
-    {0x4f82,"Intel Xe Graphics"},
-    {0x4f83,"Intel Xe Graphics"},
-    {0x4f84,"Intel Xe Graphics"},
-    {0x4f85,"Intel Xe Graphics"},
-    {0x4f86,"Intel Xe Graphics"},
-    {0x4f87,"Intel Xe Graphics"},
-    {0x4f88,"Intel Xe Graphics"},
-    {0x4f89,"Xe Graphics"},
-    {0x4f8c,"Xe Graphics"},
+    {0x4c9a,"RocketLake-S UHD Graphics"},
+    {0x4e55,"JasperLake UHD Graphics"},
+    {0x4e61,"JasperLake UHD Graphics"},
+    {0x4e71,"JasperLake UHD Graphics"},
+    {0x4f80,"DG2 Xe Graphics"},
+    {0x4f81,"DG2 Xe Graphics"},
+    {0x4f82,"DG2 Xe Graphics"},
+    {0x4f83,"DG2 Xe Graphics"},
+    {0x4f84,"DG2 Xe Graphics"},
+    {0x4f85,"DG2 Xe Graphics"},
+    {0x4f86,"DG2 Xe Graphics"},
+    {0x4f87,"DG2 Xe Graphics"},
+    {0x4f88,"DG2 Xe Graphics"},
+    {0x4f89,"ACMP Xe Graphics"},
+    {0x4f8c,"ACMP Xe Graphics"},
     {0x5002,"LE80578 Graphics Processor Unit"},
-    {0x5009,"LE80578 Video Display Controller"},
+    {0x5009,"LE80578 Video Display"},
     {0x5690,"Arc A770M"},
     {0x5691,"Arc A730M"},
     {0x5692,"Arc A550M"},
@@ -1657,17 +1802,17 @@ static const PciName INTEL_GPU_IDS[] = {
     {0x5695,"Iris Xe MAX A200M"},
     {0x5696,"Arc A570M"},
     {0x5697,"Arc A530M"},
-    {0x5698,"Arc Xe Graphics"},
+    {0x5698,"DG2 Arc Xe Graphics"},
     {0x56a0,"Arc A770"},
     {0x56a1,"Arc A750"},
     {0x56a2,"Arc A580"},
-    {0x56a3,"Arc Xe Graphics"},
-    {0x56a4,"Arc Xe Graphics"},
+    {0x56a3,"DG2 Arc Xe Graphics"},
+    {0x56a4,"DG2 Arc Xe Graphics"},
     {0x56a5,"Arc A380"},
     {0x56a6,"Arc A310"},
-    {0x56a7,"Arc Xe Graphics"},
-    {0x56a8,"Arc Xe Graphics"},
-    {0x56a9,"Arc Xe Graphics"},
+    {0x56a7,"DG2 Arc Xe Graphics"},
+    {0x56a8,"DG2 Arc Xe Graphics"},
+    {0x56a9,"DG2 Arc Xe Graphics"},
     {0x56b0,"Arc Pro A30M"},
     {0x56b1,"Arc Pro A40/A50"},
     {0x56b2,"Arc Pro A60M"},
@@ -1697,27 +1842,27 @@ static const PciName INTEL_GPU_IDS[] = {
     {0x5927,"Iris Plus Graphics 650"},
     {0x5a84,"HD Graphics 505"},
     {0x5a85,"HD Graphics 500"},
-    {0x6420,"Intel Graphics"},
-    {0x643e,"Core Ultra 200V Series Processors NPU"},
-    {0x64a0,"Core Ultra 200V Series Processors Arc Graphics 130V/140V GPU"},
-    {0x64b0,"Intel Graphics"},
-    {0x7126,"82810 DC-133 System and Graphics Controller"},
-    {0x7128,"82810-M DC-100 System and Graphics Controller"},
-    {0x712a,"82810-M DC-133 System and Graphics Controller"},
+    {0x6420,"Lunar Lake Graphics"},
+    {0x643e,"Lunar Lake NPU"},
+    {0x64a0,"Arc Graphics 130V/140V"},
+    {0x64b0,"Lunar Lake Graphics"},
+    {0x7126,"82810 DC-133 System and Graphics"},
+    {0x7128,"82810-M DC-100 System and Graphics"},
+    {0x712a,"82810-M DC-133 System and Graphics"},
     {0x7800,"82740 (i740) AGP Graphics Accelerator"},
-    {0x7d1d,"Core Ultra 200H/200V Series Processors NPU"},
-    {0x7d40,"Intel Graphics"},
-    {0x7d41,"Intel Graphics"},
-    {0x7d45,"Intel Graphics"},
+    {0x7d1d,"Core Ultra 200H/200V NPU"},
+    {0x7d40,"Meteor Lake-M Graphics"},
+    {0x7d41,"Arrow Lake-U Graphics"},
+    {0x7d45,"Meteor Lake-P Graphics"},
     {0x7d51,"Arc Pro 130T/140T"},
-    {0x7d55,"Intel Arc Graphics"},
-    {0x7d60,"Intel Graphics"},
-    {0x7d67,"Intel Graphics"},
-    {0x7dd1,"Intel Graphics"},
-    {0x7dd5,"Intel Graphics"},
-    {0x8108,"US15W/US15X SCH [Poulsbo] Graphics Controller"},
-    {0x8109,"US15L/UL11L SCH [Poulsbo] Graphics Controller"},
-    {0x8182,"Atom Processor E6xx Integrated Graphics Controller"},
+    {0x7d55,"Meteor Lake-P Arc Graphics"},
+    {0x7d60,"Meteor Lake-M Graphics"},
+    {0x7d67,"Arrow Lake-S Graphics"},
+    {0x7dd1,"Arrow Lake-P Graphics"},
+    {0x7dd5,"Meteor Lake-P Graphics"},
+    {0x8108,"US15W/US15X SCH [Poulsbo] Graphics"},
+    {0x8109,"US15L/UL11L SCH [Poulsbo] Graphics"},
+    {0x8182,"Atom Processor E6xx Graphics"},
     {0x87c0,"UHD Graphics 617"},
     {0x87ca,"UHD Graphics 617"},
     {0x8a11,"GNA Scoring Accelerator Module"},
@@ -1728,22 +1873,22 @@ static const PciName INTEL_GPU_IDS[] = {
     {0x8a58,"UHD Graphics G1"},
     {0x8a5a,"Iris Plus Graphics G4 (Ice Lake)"},
     {0x8a5c,"Iris Plus Graphics G4 (Ice Lake)"},
-    {0x9840,"UHD Graphics"},
-    {0x9841,"UHD Graphics"},
+    {0x9840,"Lakefield GT2 UHD Graphics"},
+    {0x9841,"Lakefield GT1.5 UHD Graphics"},
     {0x9a11,"GNA Scoring Accelerator module"},
-    {0x9a40,"Iris Xe Graphics"},
-    {0x9a49,"Iris Xe Graphics"},
-    {0x9a60,"UHD Graphics"},
-    {0x9a68,"UHD Graphics"},
-    {0x9a70,"UHD Graphics"},
+    {0x9a40,"Tiger Lake-UP4 GT2 Iris Xe Graphics"},
+    {0x9a49,"TigerLake-LP GT2 Iris Xe Graphics"},
+    {0x9a60,"TigerLake-H GT1 UHD Graphics"},
+    {0x9a68,"TigerLake-H GT1 UHD Graphics"},
+    {0x9a70,"Tiger Lake-H GT1 UHD Graphics"},
     {0x9a78,"UHD Graphics G4"},
     {0x9b21,"UHD Graphics 620"},
-    {0x9b41,"UHD Graphics"},
+    {0x9b41,"CometLake-U GT2 UHD Graphics"},
     {0x9ba4,"UHD Graphics 610"},
     {0x9ba8,"UHD Graphics 610"},
     {0x9baa,"Comet Lake UHD Graphics"},
     {0x9bac,"Comet Lake UHD Graphics"},
-    {0x9bc4,"UHD Graphics"},
+    {0x9bc4,"CometLake-H GT2 UHD Graphics"},
     {0x9bc5,"UHD Graphics 630"},
     {0x9bc6,"UHD Graphics P630"},
     {0x9bc8,"UHD Graphics 630"},
@@ -1751,12 +1896,12 @@ static const PciName INTEL_GPU_IDS[] = {
     {0x9bcc,"Comet Lake UHD Graphics"},
     {0x9be6,"UHD Graphics P630"},
     {0x9bf6,"UHD Graphics P630"},
-    {0xa001,"Atom Processor D4xx/D5xx/N4xx/N5xx Integrated Graphics Controller"},
-    {0xa002,"Atom Processor D4xx/D5xx/N4xx/N5xx Integrated Graphics Controller"},
-    {0xa011,"Atom Processor D4xx/D5xx/N4xx/N5xx Integrated Graphics Controller"},
-    {0xa012,"Atom Processor D4xx/D5xx/N4xx/N5xx Integrated Graphics Controller"},
-    {0xa720,"UHD Graphics"},
-    {0xa721,"UHD Graphics"},
+    {0xa001,"Atom Processor D4xx/D5xx/N4xx/N5xx Graphics"},
+    {0xa002,"Atom Processor D4xx/D5xx/N4xx/N5xx Graphics"},
+    {0xa011,"Atom Processor D4xx/D5xx/N4xx/N5xx Graphics"},
+    {0xa012,"Atom Processor D4xx/D5xx/N4xx/N5xx Graphics"},
+    {0xa720,"Raptor Lake-P UHD Graphics"},
+    {0xa721,"Raptor Lake-P UHD Graphics"},
     {0xa74f,"GNA Scoring Accelerator module"},
     {0xa780,"UHD Graphics 770"},
     {0xa781,"Raptor Lake-S UHD Graphics"},
@@ -1766,16 +1911,16 @@ static const PciName INTEL_GPU_IDS[] = {
     {0xa789,"Raptor Lake-S UHD Graphics"},
     {0xa78a,"Raptor Lake-S UHD Graphics"},
     {0xa78b,"Raptor Lake-S UHD Graphics"},
-    {0xa7a0,"Iris Xe Graphics"},
-    {0xa7a1,"Iris Xe Graphics"},
-    {0xa7a8,"UHD Graphics"},
-    {0xa7a9,"UHD Graphics"},
-    {0xa7aa,"Intel Graphics"},
-    {0xa7ab,"Intel Graphics"},
-    {0xa7ac,"Intel Graphics"},
-    {0xa7ad,"Intel Graphics"},
-    {0xad1d,"Core Ultra 200 Series Processors NPU"},
-    {0xb03e,"Core Ultra Processors (Series 3) NPU"},
+    {0xa7a0,"Raptor Lake-P Iris Xe Graphics"},
+    {0xa7a1,"Raptor Lake-P Iris Xe Graphics"},
+    {0xa7a8,"Raptor Lake-P UHD Graphics"},
+    {0xa7a9,"Raptor Lake-P UHD Graphics"},
+    {0xa7aa,"Raptor Lake-P Graphics"},
+    {0xa7ab,"Raptor Lake-P Graphics"},
+    {0xa7ac,"Raptor Lake-U Graphics"},
+    {0xa7ad,"Raptor Lake-U Graphics"},
+    {0xad1d,"Core Ultra 200 NPU"},
+    {0xb03e,"Panther Lake NPU"},
     {0xb080,"Arc B390"},
     {0xb081,"Arc B370"},
     {0xb082,"Arc B390"},
@@ -1784,32 +1929,35 @@ static const PciName INTEL_GPU_IDS[] = {
     {0xb085,"Arc Pro B370"},
     {0xb086,"Arc Pro B390"},
     {0xb087,"Arc Pro B370"},
-    {0xb08f,"Intel Graphics"},
-    {0xb090,"Intel Graphics"},
-    {0xb0a0,"Intel Graphics"},
-    {0xb0b0,"Intel Graphics"},
-    {0xb0ff,"Intel Graphics"},
-    {0xb640,"Intel Graphics"},
-    {0xe202,"Intel Graphics"},
+    {0xb08f,"Panther Lake Graphics"},
+    {0xb090,"Panther Lake Graphics"},
+    {0xb0a0,"Panther Lake Graphics"},
+    {0xb0b0,"Panther Lake Graphics"},
+    {0xb0ff,"Panther Lake Graphics"},
+    {0xb640,"Arrow Lake-H Graphics"},
+    {0xe202,"Battlemage G21 Graphics"},
     {0xe20b,"Arc B580"},
     {0xe20c,"Arc B570"},
-    {0xe20d,"Intel Graphics"},
-    {0xe210,"Intel Graphics"},
+    {0xe20d,"Battlemage G21 Graphics"},
+    {0xe210,"Battlemage G21 Graphics"},
     {0xe211,"Arc Pro B60"},
     {0xe212,"Arc Pro B50"},
-    {0xe215,"Intel Graphics"},
-    {0xe216,"Intel Graphics"},
-    {0xe220,"Intel Graphics"},
-    {0xe221,"Intel Graphics"},
+    {0xe215,"Battlemage G21 Graphics"},
+    {0xe216,"Battlemage G21 Graphics"},
+    {0xe220,"Battlemage G31 Graphics"},
+    {0xe221,"Battlemage G31 Graphics"},
     {0xe222,"Arc Pro B65"},
     {0xe223,"Arc Pro B70"},
-    {0xfd80,"Intel Graphics"},
-    {0xfd81,"Intel Graphics"},
+    {0xfd80,"Wildcat Lake Graphics"},
+    {0xfd81,"Wildcat Lake Graphics"},
 };
 
-// Generated from upstream pci.ids 2026.08.22: the graphics rows for this vendor.
+// Generated from upstream pci.ids 2026.08.22 (graphics rows changed in 2026.09.25 applied): the graphics rows for this vendor.
 // Consulted when the vendor runtime is absent; a name here beats a stale
 // installed /usr/share/hwdata/pci.ids, which can lag new silicon by a year.
+// A bracket alias that names no model ("[Intel Graphics]") is replaced by the
+// codename in front of it, so a Panther Lake iGPU reads "Panther Lake Graphics"
+// rather than a bare "Intel Graphics" shared by nine generations of silicon.
 static const PciName AMD_GPU_IDS[] = {
     {0x1114,"Radeon 840M / 860M Graphics"},
     {0x1309,"Radeon R6/R7 Graphics"},
@@ -1826,7 +1974,8 @@ static const PciName AMD_GPU_IDS[] = {
     {0x131b,"Radeon R4 Graphics"},
     {0x131c,"Radeon R7 Graphics"},
     {0x131d,"Radeon R6 Graphics"},
-    {0x13c0,"Radeon Graphics"},
+    {0x13c0,"Radeon 610M"},                    // pci.ids 2026.09.25
+    {0x164e,"Radeon 610M"},                    // Raphael, pci.ids 2026.09.25
     {0x13e9,"Ariel/Navi10Lite"},
     {0x13f9,"Oberon/Navi12Lite"},
     {0x1435,"AMD Custom GPU 0405"},
@@ -1835,10 +1984,10 @@ static const PciName AMD_GPU_IDS[] = {
     {0x150e,"Radeon 880M / 890M"},
     {0x154c,"Radeon RX 350"},
     {0x1586,"Radeon Graphics / Radeon 8050S Graphics / Radeon 8060S Graphics"},
-    {0x15d8,"Radeon Vega Series / Radeon Vega Mobile Series"},
-    {0x15dd,"Radeon Vega Series / Radeon Vega Mobile Series"},
-    {0x1636,"Radeon Vega Series / Radeon Vega Mobile Series"},
-    {0x1638,"Radeon Vega Series / Radeon Vega Mobile Series"},
+    {0x15d8,"Picasso/Raven 2 Radeon Vega Series / Radeon Vega Mobile Series"},
+    {0x15dd,"Raven Ridge Radeon Vega Series / Radeon Vega Mobile Series"},
+    {0x1636,"Renoir Radeon Vega Series / Radeon Vega Mobile Series"},
+    {0x1638,"Cezanne Radeon Vega Series / Radeon Vega Mobile Series"},
     {0x163f,"AMD Custom GPU 0405"},
     {0x1681,"Radeon 680M"},
     {0x3150,"Mobility Radeon X600"},
@@ -1854,7 +2003,7 @@ static const PciName AMD_GPU_IDS[] = {
     {0x4152,"Radeon 9600/X1050 Series"},
     {0x4153,"Radeon 9550"},
     {0x4155,"Radeon 9600"},
-    {0x4158,"Graphics Ultra Pro PCI"},
+    {0x4158,"68800AX Graphics Ultra Pro PCI"},
     {0x4164,"R300 [Radeon 9500 PRO] (Secondary)"},
     {0x4165,"R300 [Radeon 9700 PRO] (Secondary)"},
     {0x4166,"R300 [Radeon 9700 PRO] (Secondary)"},
@@ -1866,7 +2015,7 @@ static const PciName AMD_GPU_IDS[] = {
     {0x4242,"All-In-Wonder Radeon 8500 DV"},
     {0x4336,"Radeon IGP 320M"},
     {0x4337,"Radeon IGP 330M/340M/345M/350M"},
-    {0x4358,"Graphics Xpression"},
+    {0x4358,"Mach64 CX Graphics Xpression"},
     {0x4437,"Mobility Radeon 7000 IGP"},
     {0x4966,"Radeon 9000 Series"},
     {0x496e,"RV250 [Radeon 9000] (Secondary)"},
@@ -1890,7 +2039,7 @@ static const PciName AMD_GPU_IDS[] = {
     {0x4b6c,"R481 [Radeon X850 XT Platinum Edition AGP] (Secondary)"},
     {0x4c47,"3D Rage IIC PCI / Mobility Radeon 7500/7500C"},
     {0x4c57,"Mobility Radeon 7500"},
-    {0x4c59,"Rage/Radeon Mobility Series"},
+    {0x4c59,"RV100/M6 Rage/Radeon Mobility Series"},
     {0x4c66,"Mobility FireGL 9000/Radeon 9000"},
     {0x4c6e,"RV250/M9 [Mobility Radeon 9000] (Secondary)"},
     {0x4e44,"Radeon 9700/9700 PRO"},
@@ -2009,12 +2158,12 @@ static const PciName AMD_GPU_IDS[] = {
     {0x6665,"Radeon R5 M230 / R7 M260DX / Radeon 520/610 Mobile"},
     {0x6667,"Radeon R5 M230"},
     {0x666f,"Radeon HD 8550M / R5 M230"},
-    {0x66a0,"Radeon Pro/Radeon Instinct"},
+    {0x66a0,"Vega 20 Radeon Pro/Radeon Instinct"},
     {0x66a1,"Radeon Pro VII/Radeon Instinct MI50"},
     {0x66a2,"Vega 20"},
-    {0x66a3,"Radeon Pro Vega II/Radeon Pro Vega II Duo"},
+    {0x66a3,"Vega 20 Radeon Pro Vega II/Radeon Pro Vega II Duo"},
     {0x66a7,"Radeon Pro Vega 20"},
-    {0x66af,"Radeon VII"},
+    {0x66af,"Vega 20 Radeon VII"},
     {0x6704,"FirePro V7900"},
     {0x6707,"FirePro V5900"},
     {0x6718,"Radeon HD 6970"},
@@ -2051,9 +2200,9 @@ static const PciName AMD_GPU_IDS[] = {
     {0x6779,"Radeon HD 6450/7450/8450 / R5 230 OEM"},
     {0x677b,"Radeon HD 7450"},
     {0x6780,"FirePro W9000"},
-    {0x6784,"FirePro Series Graphics Adapter"},
-    {0x6788,"FirePro Series Graphics Adapter"},
-    {0x678a,"FirePro Series"},
+    {0x6784,"Tahiti FirePro Series Graphics Adapter"},
+    {0x6788,"Tahiti FirePro Series Graphics Adapter"},
+    {0x678a,"Tahiti PRO GL FirePro Series"},
     {0x6798,"Radeon HD 7970/8970 OEM / R9 280X"},
     {0x679a,"Radeon HD 7950/8950 OEM / R9 280"},
     {0x679b,"Radeon HD 7990/8990 OEM"},
@@ -2108,8 +2257,8 @@ static const PciName AMD_GPU_IDS[] = {
     {0x6843,"Radeon HD 7670M"},
     {0x6860,"Instinct MI25/MI25x2/V340/V320"},
     {0x6861,"Radeon PRO WX 9100"},
-    {0x6862,"Radeon PRO SSG"},
-    {0x6863,"Radeon Vega Frontier Edition"},
+    {0x6862,"Vega 10 XT Radeon PRO SSG"},
+    {0x6863,"Vega 10 XTX Radeon Vega Frontier Edition"},
     {0x6864,"Radeon Pro V340/Instinct MI25x2"},
     {0x6867,"Radeon Pro Vega 56"},
     {0x6868,"Radeon PRO WX 8100/8200"},
@@ -2151,7 +2300,7 @@ static const PciName AMD_GPU_IDS[] = {
     {0x68e1,"Mobility Radeon HD 5430"},
     {0x68e4,"Radeon HD 6370M/7370M"},
     {0x68e5,"Radeon HD 6330M"},
-    {0x68e9,"ATI FirePro (FireGL) Graphics Adapter"},
+    {0x68e9,"Cedar FirePro (FireGL) Graphics Adapter"},
     {0x68f1,"FirePro 2460"},
     {0x68f2,"FirePro 2270"},
     {0x68f8,"Radeon HD 7300 Series"},
@@ -2169,9 +2318,9 @@ static const PciName AMD_GPU_IDS[] = {
     {0x6938,"Radeon R9 380X / R9 M295X"},
     {0x6939,"Radeon R9 285/380"},
     {0x693b,"FirePro W7100 / Barco MXRT-7600"},
-    {0x694c,"Radeon RX Vega M GH"},
-    {0x694e,"Radeon RX Vega M GL"},
-    {0x694f,"Radeon Pro WX Vega M GL"},
+    {0x694c,"Polaris 22 XT Radeon RX Vega M GH"},
+    {0x694e,"Polaris 22 XL Radeon RX Vega M GL"},
+    {0x694f,"Polaris 22 MGL XL Radeon Pro WX Vega M GL"},
     {0x6981,"Radeon PRO WX 3200"},
     {0x6985,"Radeon PRO WX 3100"},
     {0x6987,"Radeon 540X/550X/630 / RX 640 / E9171 MCM"},
@@ -2183,7 +2332,7 @@ static const PciName AMD_GPU_IDS[] = {
     {0x69a2,"Vega 12"},
     {0x69a3,"Vega 12"},
     {0x69af,"Radeon Pro Vega 20"},
-    {0x6fdf,"Radeon RX 580 2048SP"},
+    {0x6fdf,"Radeon RX 580 2048SP / RX 590 GME"},
     {0x7100,"Radeon X1800 XT"},
     {0x7101,"Mobility Radeon X1800 XT"},
     {0x7102,"Mobility Radeon X1800"},
@@ -2309,11 +2458,11 @@ static const PciName AMD_GPU_IDS[] = {
     {0x7470,"Radeon PRO W7700"},
     {0x747e,"Radeon RX 7700 XT / 7800 XT"},
     {0x7480,"Radeon RX 7600/7600 XT/7600M XT/7600S/7700S / PRO W7600"},
-    {0x7481,"Steam Machine"},
+    {0x7481,"Navi 33 Steam Machine"},
     {0x7483,"Radeon RX 7600M/7600M XT"},
-    {0x7487,"Radeon Graphics"},
+    {0x7487,"Navi 33 Radeon Graphics"},
     {0x7489,"Radeon Pro W7500"},
-    {0x748b,"Radeon Graphics"},
+    {0x748b,"Navi 33 Radeon Graphics"},
     {0x7499,"Radeon RX 7400/7300/Pro W7400"},
     {0x749f,"Radeon RX 7500"},
     {0x74a0,"Instinct MI300A"},
@@ -2517,14 +2666,17 @@ static const PciName AMD_GPU_IDS[] = {
 // ---- curated NVIDIA: clearer names than pci.ids gives ----------------------
 static const PciName NVIDIA_GPU_NEW[] = {
     // Grace-Blackwell superchip, the GPU inside DGX Spark
-    {0x2e12,"GB10 Grace Blackwell (DGX Spark)"},
+    {0x2e12,"GB10 Grace Blackwell"},            // DGX Spark and the partner GB10 boxes
     // Jetson AGX Thor: on JetPack 7 the GPU is a PCI device on the open-RM stack
     {0x2b00,"Jetson AGX Thor (GB10B)"},
 };
 
-// Generated from upstream pci.ids 2026.08.22: Fermi (2010) and newer - the generation floor NVML itself supports.
+// Generated from upstream pci.ids 2026.08.22 (graphics rows changed in 2026.09.25 applied): Fermi (2010) and newer - the generation floor NVML itself supports.
 // Consulted when the vendor runtime is absent; a name here beats a stale
 // installed /usr/share/hwdata/pci.ids, which can lag new silicon by a year.
+// A bracket alias that names no model ("[Intel Graphics]") is replaced by the
+// codename in front of it, so a Panther Lake iGPU reads "Panther Lake Graphics"
+// rather than a bare "Intel Graphics" shared by nine generations of silicon.
 static const PciName NVIDIA_GPU_IDS[] = {
     {0x06c0,"GeForce GTX 480"},
     {0x06c4,"GeForce GTX 465"},
@@ -2590,12 +2742,12 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x0871,"GeForce 9200"},
     {0x0872,"GeForce G102M"},
     {0x0873,"GeForce G102M"},
-    {0x0874,"ION"},
+    {0x0874,"C79 ION"},
     {0x0876,"GeForce 9400M / ION"},
     {0x087a,"GeForce 9400"},
-    {0x087d,"ION"},
-    {0x087e,"ION LE"},
-    {0x087f,"ION LE"},
+    {0x087d,"C79 ION"},
+    {0x087e,"C79 ION LE"},
+    {0x087f,"C79 ION LE"},
     {0x08a0,"GeForce 320M"},
     {0x08a2,"GeForce 320M"},
     {0x08a3,"GeForce 320M"},
@@ -2623,7 +2775,7 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x0a60,"GeForce G210"},
     {0x0a62,"GeForce 205"},
     {0x0a63,"GeForce 310"},
-    {0x0a64,"ION"},
+    {0x0a64,"GT218 ION"},
     {0x0a65,"GeForce 210"},
     {0x0a66,"GeForce 310"},
     {0x0a67,"GeForce 315"},
@@ -2632,7 +2784,7 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x0a6a,"NVS 2100M"},
     {0x0a6c,"NVS 3100M"},
     {0x0a6e,"GeForce 305M"},
-    {0x0a6f,"ION"},
+    {0x0a6f,"GT218M ION"},
     {0x0a70,"GeForce 310M"},
     {0x0a71,"GeForce 305M"},
     {0x0a72,"GeForce 310M"},
@@ -2775,14 +2927,14 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x0ffd,"NVS 510"},
     {0x0ffe,"Quadro K2000"},
     {0x0fff,"Quadro 410"},
-    {0x1001,"GeForce GTX TITAN Z"},
-    {0x1003,"GeForce GTX Titan LE"},
+    {0x1001,"GK110B GeForce GTX TITAN Z"},
+    {0x1003,"GK110 GeForce GTX Titan LE"},
     {0x1004,"GeForce GTX 780"},
-    {0x1005,"GeForce GTX TITAN"},
+    {0x1005,"GK110 GeForce GTX TITAN"},
     {0x1007,"GeForce GTX 780 Rev. 2"},
     {0x1008,"GeForce GTX 780 Ti 6GB"},
     {0x100a,"GeForce GTX 780 Ti"},
-    {0x100c,"GeForce GTX TITAN Black"},
+    {0x100c,"GK110B GeForce GTX TITAN Black"},
     {0x101e,"Tesla K20X"},
     {0x101f,"Tesla K20"},
     {0x1020,"Tesla K20X"},
@@ -2797,10 +2949,10 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x102a,"Tesla K40t"},
     {0x102d,"Tesla K80"},
     {0x102e,"Tesla K40d"},
-    {0x102f,"Tesla Stella Solo"},
+    {0x102f,"GK110BGL Tesla Stella Solo"},
     {0x103a,"Quadro K6000"},
     {0x103c,"Quadro K5200"},
-    {0x103f,"Tesla Stella SXM"},
+    {0x103f,"GK110BGL Tesla Stella SXM"},
     {0x1040,"GeForce GT 520"},
     {0x1042,"GeForce 510"},
     {0x1045,"GF119"},
@@ -2879,7 +3031,7 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x11a9,"GeForce GTX 870M"},
     {0x11aa,"GK104-INT"},
     {0x11ac,"GK104-CS"},
-    {0x11af,"GRID IceCube"},
+    {0x11af,"GK104GLM GRID IceCube"},
     {0x11b0,"GRID K240Q / K260Q vGPU"},
     {0x11b1,"GRID K2 Tesla USM"},
     {0x11b4,"Quadro K4200"},
@@ -3022,7 +3174,7 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x13d8,"GeForce GTX 960 OEM / 970M"},
     {0x13d9,"GeForce GTX 965M"},
     {0x13da,"GeForce GTX 980 Mobile"},
-    {0x13e4,"Graphics Device ES-A"},
+    {0x13e4,"GM204 Graphics ES-A"},
     {0x13e7,"GeForce GTX 980 Engineering Sample"},
     {0x13f0,"Quadro M5000"},
     {0x13f1,"Quadro M4000"},
@@ -3065,14 +3217,14 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x174e,"GeForce MX110"},
     {0x1789,"GRID M3-3020"},
     {0x179c,"GeForce 940MX"},
-    {0x17c2,"GeForce GTX TITAN X"},
+    {0x17c2,"GM200 GeForce GTX TITAN X"},
     {0x17c8,"GeForce GTX 980 Ti"},
     {0x17f0,"Quadro M6000"},
     {0x17f1,"Quadro M6000 24GB"},
     {0x17fd,"Tesla M40"},
-    {0x1b00,"TITAN X Pascal"},
+    {0x1b00,"GP102 TITAN X Pascal"},
     {0x1b01,"GeForce GTX 1080 Ti 10GB"},
-    {0x1b02,"TITAN Xp"},
+    {0x1b02,"GP102 TITAN Xp"},
     {0x1b04,"GP102"},
     {0x1b06,"GeForce GTX 1080 Ti"},
     {0x1b07,"P102-100"},
@@ -3165,7 +3317,7 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x1d34,"Quadro P520"},
     {0x1d52,"GeForce MX250"},
     {0x1d56,"GeForce MX330"},
-    {0x1d81,"TITAN V"},
+    {0x1d81,"GV100 TITAN V"},
     {0x1d83,"CMP 100-200"},
     {0x1d84,"CMP 100-210"},
     {0x1db0,"Tesla GV100 SXM2-16GB SKU 890"},
@@ -3186,7 +3338,7 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x1df4,"CMP 100-210"},
     {0x1df5,"Tesla V100 SXM2 16GB"},
     {0x1df6,"Tesla V100S PCIe 32GB"},
-    {0x1e02,"TITAN RTX"},
+    {0x1e02,"TU102 TITAN RTX"},
     {0x1e03,"GeForce RTX 2080 Ti 12GB"},
     {0x1e04,"GeForce RTX 2080 Ti"},
     {0x1e07,"GeForce RTX 2080 Ti Rev. A"},
@@ -3270,13 +3422,13 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x1fb0,"Quadro T1000 Mobile"},
     {0x1fb1,"T600"},
     {0x1fb2,"Quadro T400 Mobile"},
-    {0x1fb6,"T600 Laptop GPU"},
-    {0x1fb7,"T550 Laptop GPU"},
+    {0x1fb6,"T600 Laptop"},
+    {0x1fb7,"T550 Laptop"},
     {0x1fb8,"Quadro T2000 Mobile / Max-Q"},
     {0x1fb9,"Quadro T1000 Mobile"},
     {0x1fba,"T600 Mobile"},
     {0x1fbb,"Quadro T500 Mobile"},
-    {0x1fbc,"T1200 Laptop GPU"},
+    {0x1fbc,"T1200 Laptop"},
     {0x1fbf,"TU117GL"},
     {0x1fd9,"GeForce GTX 1650 Mobile Refresh"},
     {0x1fdd,"GeForce GTX 1650 Mobile Refresh"},
@@ -3300,7 +3452,7 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x20bd,"A800 SXM4 40GB"},
     {0x20be,"GRID A100A"},
     {0x20bf,"GRID A100B"},
-    {0x20c0,"Initial DevID"},
+    {0x20c0,"GA100 Initial DevID"},
     {0x20c2,"CMP 170HX"},
     {0x20f0,"A100-PG506-207"},
     {0x20f1,"A100 PCIe 40GB"},
@@ -3309,7 +3461,7 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x20f5,"A800 80GB PCIe"},
     {0x20f6,"A800 40GB PCIe"},
     {0x20fd,"AX800 Converged Accelerator"},
-    {0x20fe,"INT SKU"},
+    {0x20fe,"GA100 INT SKU"},
     {0x20ff,"GA100"},
     {0x2182,"GeForce GTX 1660 Ti"},
     {0x2183,"TU116"},
@@ -3374,14 +3526,14 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x2345,"GH100-88K-A1"},
     {0x2348,"GH200 144G HBM3e"},
     {0x237e,"H100 GH3"},
-    {0x237f,"Skinny Joe"},
+    {0x237f,"GH100 Skinny Joe"},
     {0x23b0,"GH100"},
     {0x23f0,"GH100"},
     {0x2414,"GeForce RTX 3060 Ti"},
     {0x2420,"GeForce RTX 3080 Ti Mobile"},
-    {0x2438,"RTX A5500 Laptop GPU"},
-    {0x2460,"GeForce RTX 3080 Ti Laptop GPU"},
-    {0x2480,"Reserved Dev ID A"},
+    {0x2438,"RTX A5500 Laptop"},
+    {0x2460,"GeForce RTX 3080 Ti Laptop"},
+    {0x2480,"GA104 Reserved Dev ID A"},
     {0x2482,"GeForce RTX 3070 Ti"},
     {0x2483,"GA104"},
     {0x2484,"GeForce RTX 3070"},
@@ -3396,7 +3548,7 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x249c,"GeForce RTX 3080 Mobile / Max-Q 8GB/16GB"},
     {0x249d,"GeForce RTX 3070 Mobile / Max-Q"},
     {0x249f,"GA104M"},
-    {0x24a0,"Geforce RTX 3070 Ti Laptop GPU"},
+    {0x24a0,"Geforce RTX 3070 Ti Laptop"},
     {0x24a4,"GA104M"},
     {0x24ac,"GeForce RTX 30x0 Engineering Sample"},
     {0x24ad,"GeForce RTX 3060 Engineering Sample"},
@@ -3406,19 +3558,19 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x24b6,"RTX A5000 Mobile"},
     {0x24b7,"RTX A4000 Mobile"},
     {0x24b8,"RTX A3000 Mobile"},
-    {0x24b9,"RTX A3000 12GB Laptop GPU"},
-    {0x24ba,"RTX A4500 Laptop GPU"},
-    {0x24bb,"RTX A3000 Laptop GPU"},
+    {0x24b9,"RTX A3000 12GB Laptop"},
+    {0x24ba,"RTX A4500 Laptop"},
+    {0x24bb,"RTX A3000 Laptop"},
     {0x24bf,"GeForce RTX 3070 Engineering Sample"},
-    {0x24c0,"Initial Dev ID B"},
+    {0x24c0,"GA104 Initial Dev ID B"},
     {0x24c7,"GeForce RTX 3060 8GB"},
     {0x24c8,"GeForce RTX 3070 GDDR6X"},
     {0x24c9,"GeForce RTX 3060 Ti GDDR6X"},
     {0x24dc,"GeForce RTX 3080 Mobile / Max-Q 8GB/16GB"},
     {0x24dd,"GeForce RTX 3070 Mobile / Max-Q"},
     {0x24df,"GA104M"},
-    {0x24e0,"Geforce RTX 3070 Ti Laptop GPU"},
-    {0x24fa,"RTX A4500 Embedded GPU"},
+    {0x24e0,"Geforce RTX 3070 Ti Laptop"},
+    {0x24fa,"RTX A4500 Embedded"},
     {0x2501,"GeForce RTX 3060"},
     {0x2503,"GeForce RTX 3060"},
     {0x2504,"GeForce RTX 3060 Lite Hash Rate"},
@@ -3427,13 +3579,13 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x2508,"GeForce RTX 3050 OEM"},
     {0x2509,"GeForce RTX 3060 12GB Rev. 2"},
     {0x2520,"GeForce RTX 3060 Mobile / Max-Q"},
-    {0x2521,"GeForce RTX 3060 Laptop GPU"},
+    {0x2521,"GeForce RTX 3060 Laptop"},
     {0x2523,"GeForce RTX 3050 Ti Mobile / Max-Q"},
     {0x252f,"GeForce RTX 3060 Engineering Sample"},
     {0x2531,"RTX A2000"},
     {0x2544,"GeForce RTX 3060"},
     {0x2560,"GeForce RTX 3060 Mobile / Max-Q"},
-    {0x2561,"GeForce RTX 3060 Laptop GPU"},
+    {0x2561,"GeForce RTX 3060 Laptop"},
     {0x2563,"GeForce RTX 3050 Ti Mobile / Max-Q"},
     {0x2571,"RTX A2000 12GB"},
     {0x2582,"GeForce RTX 3050 8GB"},
@@ -3448,8 +3600,8 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x25a7,"GeForce MX570"},
     {0x25a9,"GeForce RTX 2050"},
     {0x25aa,"GeForce MX570 A"},
-    {0x25ab,"GeForce RTX 3050 4GB Laptop GPU"},
-    {0x25ac,"GeForce RTX 3050 6GB Laptop GPU"},
+    {0x25ab,"GeForce RTX 3050 4GB Laptop"},
+    {0x25ac,"GeForce RTX 3050 6GB Laptop"},
     {0x25ad,"GeForce RTX 2050"},
     {0x25af,"GeForce RTX 3050 Engineering Sample"},
     {0x25b0,"RTX A1000"},
@@ -3457,20 +3609,20 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x25b5,"RTX A4 Mobile"},
     {0x25b6,"A2 / A16"},
     {0x25b8,"RTX A2000 Mobile"},
-    {0x25b9,"RTX A1000 Laptop GPU"},
-    {0x25ba,"RTX A2000 8GB Laptop GPU"},
-    {0x25bb,"RTX A500 Laptop GPU"},
-    {0x25bc,"RTX A1000 6GB Laptop GPU"},
-    {0x25bd,"RTX A500 Laptop GPU"},
+    {0x25b9,"RTX A1000 Laptop"},
+    {0x25ba,"RTX A2000 8GB Laptop"},
+    {0x25bb,"RTX A500 Laptop"},
+    {0x25bc,"RTX A1000 6GB Laptop"},
+    {0x25bd,"RTX A500 Laptop"},
     {0x25e0,"GeForce RTX 3050 Ti Mobile"},
     {0x25e2,"GeForce RTX 3050 Mobile"},
     {0x25e5,"GeForce RTX 3050 Mobile"},
-    {0x25ec,"GeForce RTX 3050 6GB Laptop GPU"},
+    {0x25ec,"GeForce RTX 3050 6GB Laptop"},
     {0x25ed,"GeForce RTX 2050"},
-    {0x25f9,"RTX A1000 Embedded GPU"},
-    {0x25fa,"RTX A2000 Embedded GPU"},
-    {0x25fb,"RTX A500 Embedded GPU"},
-    {0x2681,"RTX TITAN Ada"},
+    {0x25f9,"RTX A1000 Embedded"},
+    {0x25fa,"RTX A2000 Embedded"},
+    {0x25fb,"RTX A500 Embedded"},
+    {0x2681,"AD102 RTX TITAN Ada"},
     {0x2684,"GeForce RTX 4090"},
     {0x2685,"GeForce RTX 4090 D"},
     {0x2689,"GeForce RTX 4070 Ti SUPER"},
@@ -3490,10 +3642,10 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x2704,"GeForce RTX 4080"},
     {0x2705,"GeForce RTX 4070 Ti SUPER"},
     {0x2709,"GeForce RTX 4070"},
-    {0x2717,"GeForce RTX 4090 Laptop GPU"},
-    {0x2730,"RTX 5000 Ada Generation Laptop GPU"},
-    {0x2757,"GeForce RTX 4090 Laptop GPU"},
-    {0x2770,"RTX 5000 Ada Generation Embedded GPU"},
+    {0x2717,"GeForce RTX 4090 Laptop"},
+    {0x2730,"RTX 5000 Ada Generation Laptop"},
+    {0x2757,"GeForce RTX 4090 Laptop"},
+    {0x2770,"RTX 5000 Ada Generation Embedded"},
     {0x2782,"GeForce RTX 4070 Ti"},
     {0x2783,"GeForce RTX 4070 SUPER"},
     {0x2785,"AC AD104 20GB"},
@@ -3504,46 +3656,46 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x27b1,"RTX 4500 Ada Generation"},
     {0x27b2,"RTX 4000 Ada Generation"},
     {0x27b7,"L16"},
-    {0x27ba,"RTX 4000 Ada Generation Laptop GPU"},
-    {0x27bb,"RTX 3500 Ada Generation Laptop GPU"},
+    {0x27ba,"RTX 4000 Ada Generation Laptop"},
+    {0x27bb,"RTX 3500 Ada Generation Laptop"},
     {0x27e0,"GeForce RTX 4080 Max-Q / Mobile"},
-    {0x27fa,"RTX 4000 Ada Generation Embedded GPU"},
-    {0x27fb,"RTX 3500 Ada Generation Embedded GPU"},
+    {0x27fa,"RTX 4000 Ada Generation Embedded"},
+    {0x27fb,"RTX 3500 Ada Generation Embedded"},
     {0x2803,"GeForce RTX 4060 Ti"},
     {0x2805,"GeForce RTX 4060 Ti 16GB"},
     {0x2808,"GeForce RTX 4060"},
     {0x2820,"GeForce RTX 4070 Max-Q / Mobile"},
-    {0x2822,"GeForce RTX 3050 A Laptop GPU"},
-    {0x2838,"RTX 3000 Ada Generation Laptop GPU"},
+    {0x2822,"GeForce RTX 3050 A Laptop"},
+    {0x2838,"RTX 3000 Ada Generation Laptop"},
     {0x2860,"GeForce RTX 4070 Max-Q / Mobile"},
-    {0x2878,"RTX 3000 Ada Generation Embedded GPU"},
+    {0x2878,"RTX 3000 Ada Generation Embedded"},
     {0x2882,"GeForce RTX 4060"},
     {0x28a0,"GeForce RTX 4060 Max-Q / Mobile"},
     {0x28a1,"GeForce RTX 4050 Max-Q / Mobile"},
-    {0x28a3,"GeForce RTX 3050 A Laptop GPU"},
+    {0x28a3,"GeForce RTX 3050 A Laptop"},
     {0x28b0,"RTX 2000 / 2000E Ada Generation"},
-    {0x28b8,"RTX 2000 Ada Generation Laptop GPU"},
-    {0x28b9,"RTX 1000 Ada Generation Laptop GPU"},
-    {0x28ba,"RTX 500 Ada Generation Laptop GPU"},
-    {0x28bb,"RTX 500 Ada Generation Laptop GPU"},
+    {0x28b8,"RTX 2000 Ada Generation Laptop"},
+    {0x28b9,"RTX 1000 Ada Generation Laptop"},
+    {0x28ba,"RTX 500 Ada Generation Laptop"},
+    {0x28bb,"RTX 500 Ada Generation Laptop"},
     {0x28e0,"GeForce RTX 4060 Max-Q / Mobile"},
     {0x28e1,"GeForce RTX 4050 Max-Q / Mobile"},
-    {0x28e3,"GeForce RTX 3050 A Laptop GPU"},
-    {0x28f8,"RTX 2000 Ada Generation Embedded GPU"},
-    {0x2900,"Reserved Dev ID A"},
+    {0x28e3,"GeForce RTX 3050 A Laptop"},
+    {0x28f8,"RTX 2000 Ada Generation Embedded"},
+    {0x2900,"GB100 Reserved Dev ID A"},
     {0x2901,"B200"},
     {0x2909,"HGX B200 168GB"},
     {0x2924,"GB100"},
     {0x2925,"GB100"},
     {0x293d,"GB100"},
-    {0x2940,"Reserved Dev ID B"},
+    {0x2940,"GB100 Reserved Dev ID B"},
     {0x2941,"HGX GB200"},
     {0x297e,"GB100"},
-    {0x2980,"Reserved Dev ID A"},
+    {0x2980,"GB102 Reserved Dev ID A"},
     {0x29bb,"DRIVE P2021"},
-    {0x29c0,"Reserved Dev ID B"},
+    {0x29c0,"GB102 Reserved Dev ID B"},
     {0x29f1,"GB102"},
-    {0x2b00,"Jetson AGX Thor"},
+    {0x2b00,"GB10B Jetson AGX Thor"},
     {0x2b85,"GeForce RTX 5090"},
     {0x2b87,"GeForce RTX 5090 D"},
     {0x2b8c,"GeForce RTX 5090 D V2"},
@@ -3562,53 +3714,63 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x2c31,"RTX PRO 4500 Blackwell"},
     {0x2c33,"RTX PRO 4000 Blackwell SFF Edition"},
     {0x2c34,"RTX PRO 4000 Blackwell"},
-    {0x2c38,"RTX PRO 5000 Blackwell Generation Laptop GPU"},
-    {0x2c39,"RTX PRO 4000 Blackwell Generation Laptop GPU"},
+    {0x2c38,"RTX PRO 5000 Blackwell Generation Laptop"},
+    {0x2c39,"RTX PRO 4000 Blackwell Generation Laptop"},
     {0x2c3a,"RTX PRO 4500 Blackwell Server Edition"},
     {0x2c58,"GeForce RTX 5090 Max-Q / Mobile"},
     {0x2c59,"GeForce RTX 5080 Max-Q / Mobile"},
-    {0x2c77,"RTX PRO 5000 Blackwell Embedded GPU"},
-    {0x2c79,"RTX PRO 4000 Blackwell Embedded GPU"},
+    {0x2c77,"RTX PRO 5000 Blackwell Embedded"},
+    {0x2c79,"RTX PRO 4000 Blackwell Embedded"},
     {0x2d04,"GeForce RTX 5060 Ti"},
     {0x2d05,"GeForce RTX 5060"},
     {0x2d18,"GeForce RTX 5070 Max-Q / Mobile"},
     {0x2d19,"GeForce RTX 5060 Max-Q / Mobile"},
     {0x2d2c,"GB6-128 (N22Y-ES-A1)"},
     {0x2d30,"RTX PRO 2000 Blackwell"},
-    {0x2d39,"RTX PRO 2000 Blackwell Generation Laptop GPU"},
+    {0x2d39,"RTX PRO 2000 Blackwell Generation Laptop"},
     {0x2d58,"GeForce RTX 5070 Max-Q / Mobile"},
     {0x2d59,"GeForce RTX 5060 Max-Q / Mobile"},
-    {0x2d79,"RTX PRO 2000 Blackwell Embedded GPU"},
+    {0x2d79,"RTX PRO 2000 Blackwell Embedded"},
     {0x2d83,"GeForce RTX 5050"},
     {0x2d98,"GeForce RTX 5050 Max-Q / Mobile"},
-    {0x2db8,"RTX PRO 1000 Blackwell Generation Laptop GPU"},
-    {0x2db9,"RTX PRO 500 Blackwell Generation Laptop GPU"},
+    {0x2db8,"RTX PRO 1000 Blackwell Generation Laptop"},
+    {0x2db9,"RTX PRO 500 Blackwell Generation Laptop"},
     {0x2dd8,"GeForce RTX 5050 Max-Q / Mobile"},
-    {0x2df9,"RTX PRO 500 Blackwell Embedded GPU"},
+    {0x2df9,"RTX PRO 500 Blackwell Embedded"},
     {0x2e03,"RTX Spark N1X (6144-core Blackwell RTX GPU)"},
     {0x2e06,"RTX Spark N1X (5120-core Blackwell RTX GPU)"},
     {0x2e12,"GB10"},
-    {0x2e13,"Desktop Device"},
-    {0x2e2a,"JMJWOA-Generic-GPU"},
+    {0x2e13,"RTX Spark N1X"},                  // pci.ids 2026.09.25
+    {0x2c09,"GeForce RTX 5070"},
+    // pci.ids 2026.10.14
+    {0x27b6,"L2"}, {0x27b8,"L4"},             // two-character models the generator dropped
+    {0x290a,"B200"},                           // B100 rows stay unnamed: upstream conflicts
+    {0x3002,"GR100"}, {0x307e,"GR100"}, {0x307f,"GR100"},
+    {0x3041,"VR NVL72"},                       // driver 620 supported-GPU list
+    // pci.ids 2026.11.14 / driver 620.70.06
+    {0x2bbd,"RTX PRO 5500 Blackwell Workstation Edition"},
+    {0x2f02,"GeForce RTX 5070 SUPER"},
+    {0x2687,"GeForce RTX 4080"},
+    {0x2e02,"GB20B JMJWOA-Generic-GPU"},
+    {0x3080,"GR102"}, {0x30ff,"GR102"},
+    {0x3183,"GB110"}, {0x3184,"GB110"},
+    {0x3400,"GB10B Tegra iGPU"},
+    {0x2e2a,"GB20B JMJWOA-Generic-GPU"},
     {0x2f04,"GeForce RTX 5070"},
     {0x2f06,"GeForce RTX 5060"},
     {0x2f18,"GeForce RTX 5070 Ti Mobile"},
-    {0x2f38,"RTX PRO 3000 Blackwell Generation Laptop GPU"},
+    {0x2f38,"RTX PRO 3000 Blackwell Generation Laptop"},
     {0x2f58,"GeForce RTX 5070 Ti Mobile"},
-    {0x2f95,"Vera Rubin CPU"},
-    {0x2f96,"Vera Rubin CPU"},
-    {0x2f97,"Vera Rubin CPU"},
-    {0x2f98,"Vera Rubin CPU"},
-    {0x3000,"Reserved Dev ID A"},
-    {0x3021,"PCIe Faber"},
-    {0x3040,"Reserved Dev ID B"},
+    {0x3000,"GR100 Reserved Dev ID A"},
+    {0x3021,"GR100 PCIe Faber"},
+    {0x3040,"GR100 Reserved Dev ID B"},
     {0x30c0,"GR102"},
-    {0x3180,"Reserved Dev ID A"},
+    {0x3180,"GB110 Reserved Dev ID A"},
     {0x3182,"B300 SXM6 AC"},
     {0x31a1,"GB300 MaxQ"},
-    {0x31c0,"Reserved Dev ID B"},
+    {0x31c0,"GB110 Reserved Dev ID B"},
     {0x31c2,"GB300"},
-    {0x31c3,"GB300"},
+    {0x31c3,"GB300"},       // keep: pci.ids says "GB300-252", which is only subsystem 23AB
     {0x31fe,"GB110"},
     {0x3200,"GB112"},
     {0x3224,"GB112"},
@@ -3625,11 +3787,13 @@ static bool is_generic_gpu_name(const string& n) {
            l.find("integrated graphics control") != string::npos;
 }
 
-// The generated table is regenerated from upstream pci.ids and is authoritative
-// whenever it names an actual model; the curated table is the backstop for the
-// rows upstream still records as a bare "Intel Graphics".  Consulting the
-// generated table FIRST matters: upstream now names the Panther Lake b08x block
-// Arc B370/B390, which is more specific than anything hand-written for it.
+// Curated first, then generated.  That order is only safe because the curated
+// table has been reduced to rows upstream does not carry at all, plus two
+// friendlier names for GB10 and Thor - see the invariant on the curated table.
+// The generated table no longer contains a single bare "Intel Graphics": a
+// bracket alias naming no model is replaced by the codename in front of it, so
+// a Panther Lake iGPU reads "Panther Lake Graphics" and a Wildcat Lake one
+// reads "Wildcat Lake Graphics" instead of sharing one meaningless string.
 static string gpu_name_from_tables(const string& v4, const string& d4) {
     if (v4.empty() || d4.empty()) return "";
     uint16_t id = (uint16_t)strtoul(d4.c_str(), nullptr, 16);
@@ -3644,11 +3808,10 @@ static string gpu_name_from_tables(const string& v4, const string& d4) {
     } else if (v4 == "1002") {
         gen = pci_table_lookup(AMD_GPU_IDS, sizeof(AMD_GPU_IDS)/sizeof(*AMD_GPU_IDS), id);
         cur = pci_table_lookup(AMD_GPU_NEW, sizeof(AMD_GPU_NEW)/sizeof(*AMD_GPU_NEW), id);
-        if (!cur) cur = pci_table_lookup(AMD_NPU_IDS, sizeof(AMD_NPU_IDS)/sizeof(*AMD_NPU_IDS), id);
     }
-    if (gen && !is_generic_gpu_name(gen)) return string(gen);
     if (cur) return string(cur);
-    return gen ? string(gen) : string();
+    if (gen) return string(gen);
+    return string();
 }
 
 // Render nodes are readable by the "render" group; card nodes usually are not.
@@ -3666,7 +3829,7 @@ static string render_node_for_bus(const string& bus_id) {
 // and returns just the version tail ("1.16.0").
 static string soname_version(const string& stem) {
     static const char* DIRS[] = {
-        "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu",
+        "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu",
         "/usr/lib64", "/usr/lib", "/usr/local/lib", "/opt/intel/oneapi/lib"
     };
     const string link   = stem + ".so.1";
@@ -3726,36 +3889,52 @@ static string rocm_version() {
         return (dots >= 1 && dots <= 3) ? v : string();
     };
 
+    // Compare field by field as integers.  Lexicographically "6.10.0" sorts
+    // below "6.9.0" and "10.0.0" below "7.2.0", so a string compare would pick
+    // the older install the first time AMD ships a two-digit field - and the
+    // ROCm major reached 10 in 2026.
+    auto newer = [](const string& a, const string& b) {
+        size_t i = 0, j = 0;
+        while (i < a.size() || j < b.size()) {
+            long x = 0, y = 0;
+            while (i < a.size() && a[i] != '.') x = x * 10 + (a[i++] - '0');
+            while (j < b.size() && b[j] != '.') y = y * 10 + (b[j++] - '0');
+            if (x != y) return x > y;
+            if (i < a.size()) i++;
+            if (j < b.size()) j++;
+        }
+        return false;
+    };
+    // ROCm 10 packages rocm-core per release under <root>/core-X.Y/.info/version
+    // (TheRock layout), with no top-level .info at all.
+    auto read_root = [&](const string& root) -> string {
+        string v = read_info(root);
+        if (!v.empty()) return v;
+        string best;
+        if (dir_exists(root))
+            for (auto& n : list_dir(root)) {
+                if (n.rfind("core-", 0) != 0) continue;
+                string cv = read_info(root + "/" + n);
+                if (!cv.empty() && (best.empty() || newer(cv, best))) best = cv;
+            }
+        return best;
+    };
+
     if (const char* env = getenv("ROCM_PATH")) {
-        string v = read_info(env);
+        string v = read_root(env);
         if (!v.empty()) return v;
     }
     {
-        string v = read_info("/opt/rocm");
+        string v = read_root("/opt/rocm");
         if (!v.empty()) return v;
     }
     // 2. A versioned install whose /opt/rocm alternatives symlink was never
     //    made.  Highest version wins.
     if (dir_exists("/opt")) {
-        // Compare field by field as integers.  Lexicographically "6.10.0" sorts
-        // below "6.9.0", so a string compare would pick the older install the
-        // first time AMD ships a two-digit minor.
-        auto newer = [](const string& a, const string& b) {
-            size_t i = 0, j = 0;
-            while (i < a.size() || j < b.size()) {
-                long x = 0, y = 0;
-                while (i < a.size() && a[i] != '.') x = x * 10 + (a[i++] - '0');
-                while (j < b.size() && b[j] != '.') y = y * 10 + (b[j++] - '0');
-                if (x != y) return x > y;
-                if (i < a.size()) i++;
-                if (j < b.size()) j++;
-            }
-            return false;
-        };
         string best;
         for (auto& n : list_dir("/opt")) {
             if (n.rfind("rocm-", 0) != 0) continue;
-            string v = read_info("/opt/" + n);
+            string v = read_root("/opt/" + n);
             if (!v.empty() && (best.empty() || newer(v, best))) best = v;
         }
         if (!best.empty()) return best;
@@ -3789,6 +3968,27 @@ static string rocm_version() {
         }
         if (bestCode > 0)
             return sfmt("%ld.%ld.%ld", bestCode / 10000, (bestCode / 100) % 100, bestCode % 100);
+    }
+    // 4. Ubuntu 26.04 packages ROCm 7.1 in universe, but nothing - not even
+    //    `apt install rocm` - pulls in librocm-core1, so steps 1-3 find
+    //    nothing on a typical install.  The HIP runtime's soname is
+    //    libamdhip64.so.<major>.<minor>.<build>: the first two fields are the
+    //    ROCm release, and only those two are reported.
+    {
+        static const char* DIRS[] = { "/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu",
+                                      "/usr/lib64", "/usr/lib", "/opt/rocm/lib" };
+        int bm = 0, bn = 0;
+        for (const char* d : DIRS) {
+            if (!dir_exists(d)) continue;
+            for (auto& n : list_dir(d)) {
+                if (n.rfind("libamdhip64.so.", 0) != 0) continue;
+                int a = 0, b = 0, c = 0;
+                if (sscanf(n.c_str() + 15, "%d.%d.%d", &a, &b, &c) != 3) continue;
+                if (a < 5 || a > 99 || b > 99) continue;      // ROCm 5.x and later
+                if (a > bm || (a == bm && b > bn)) { bm = a; bn = b; }
+            }
+        }
+        if (bm > 0) return sfmt("%d.%d", bm, bn);
     }
     return "";      // no ROCm installed - the normal case on a consumer Ryzen
 }
@@ -3886,15 +4086,40 @@ static bool cpu_has_l3(int cpu) {
 
 // Returns a per-CPU class string ("P", "E", "LP-E") or an empty vector when the
 // CPU is not hybrid / the kernel does not report core types.
+//
+// Three perf PMU groups can exist, not two:
+//   cpu_core      P-cores
+//   cpu_atom      E-cores (and, on most parts, the LP-E island as well)
+//   cpu_lowpower  LP-E cores of a DIFFERENT microarchitecture than the E-cores
+//                 (kernel 6.13+; Arrow Lake-H, whose Crestmont LP-E island sits
+//                 beside Skymont E-cores).  Reading only core/atom used to drop
+//                 those four cores out of every class.
+// The groups only exist when perf knows the model (Panther Lake 6.15+, Wildcat
+// Lake 6.18+, Nova Lake 7.0+); detect_core_types_intel_cpuid() covers the rest.
+static void split_atom_by_l3(const vector<int>& pcores, const vector<int>& ecores,
+                             int ncpu, vector<string>& types) {
+    // A core with no L3 is off the LLC ring: that is how the Low-Power E island
+    // is wired on Meteor Lake, Lunar Lake and Panther Lake.  Only trust the
+    // signal when the P-cores DO report an L3 - a kernel that publishes no
+    // cache topology at all must not turn every E-core into an LP-E core.
+    bool pHasL3 = false;
+    for (int c : pcores) if (c >= 0 && c < ncpu && cpu_has_l3(c)) { pHasL3 = true; break; }
+    for (int c : ecores) {
+        if (c < 0 || c >= ncpu) continue;
+        types[(size_t)c] = (pHasL3 && !cpu_has_l3(c)) ? "LP-E" : "E";
+    }
+}
+
 static vector<string> detect_core_types_linux(int ncpu) {
     vector<string> types((size_t)ncpu);
-    vector<int> pcores, ecores;
+    vector<int> pcores, ecores, lpcores;
     string s;
 
-    if (rd_str("/sys/devices/cpu_core/cpus", s)) parse_cpu_list(s, pcores);
-    if (rd_str("/sys/devices/cpu_atom/cpus", s)) parse_cpu_list(s, ecores);
+    if (rd_str("/sys/devices/cpu_core/cpus", s))     parse_cpu_list(s, pcores);
+    if (rd_str("/sys/devices/cpu_atom/cpus", s))     parse_cpu_list(s, ecores);
+    if (rd_str("/sys/devices/cpu_lowpower/cpus", s)) parse_cpu_list(s, lpcores);
 
-    if (pcores.empty() && ecores.empty()) {
+    if (pcores.empty() && ecores.empty() && lpcores.empty()) {
         const string tdir = "/sys/devices/system/cpu/types";
         if (dir_exists(tdir)) {
             for (auto& n : list_dir(tdir)) {
@@ -3907,21 +4132,47 @@ static vector<string> detect_core_types_linux(int ncpu) {
             }
         }
     }
-    if (pcores.empty() || ecores.empty()) return {};   // not a hybrid part
+    if (pcores.empty() || (ecores.empty() && lpcores.empty())) return {};   // not hybrid
 
     for (int c : pcores) if (c >= 0 && c < ncpu) types[(size_t)c] = "P";
-    // Split the Atom cores into on-ring E-cores and the off-ring LP-E island.
-    bool anyL3 = false, anyNoL3 = false;
-    for (int c : ecores) {
-        if (c < 0 || c >= ncpu) continue;
-        if (cpu_has_l3(c)) anyL3 = true; else anyNoL3 = true;
-    }
-    for (int c : ecores) {
-        if (c < 0 || c >= ncpu) continue;
-        types[(size_t)c] = (anyL3 && anyNoL3 && !cpu_has_l3(c)) ? "LP-E" : "E";
-    }
+    split_atom_by_l3(pcores, ecores, ncpu, types);
+    for (int c : lpcores) if (c >= 0 && c < ncpu) types[(size_t)c] = "LP-E";
     return types;
 }
+
+// Fallback for a hybrid Intel part the running kernel's perf does not know yet
+// (Panther Lake before 6.15, Wildcat Lake before 6.18, Nova Lake before 7.0):
+// CPUID leaf 0x1A, read on each CPU, gives the core type in EAX[31:24] -
+// 0x40 Core, 0x20 Atom.  Same pinned-CPUID approach as the AMD path.
+#if !XPU_X86
+static vector<string> detect_core_types_intel_cpuid(int) { return {}; }
+#else
+static vector<string> detect_core_types_intel_cpuid(int ncpu) {
+    if (cpu_is_amd() || ncpu <= 0) return {};
+    uint32_t r[4];
+    if (!cpuid_at(0, 0, r) || r[0] < 0x1A) return {};
+    if (!cpuid_at(7, 0, r) || !(r[3] & (1u << 15))) return {};   // CPUID.7.EDX[15] = hybrid
+    vector<int> pcores, ecores;
+    for (int i = 0; i < ncpu; i++) {
+        uint32_t t = 0;
+        bool pinned = with_cpu_pinned(i, [&]() {
+            uint32_t q[4];
+            if (cpuid_at(0x1A, 0, q)) t = q[0] >> 24;
+        });
+        // All or nothing: a cpuset that forbids some CPUs would otherwise leave
+        // them unclassified beside classified ones, skewing every class average.
+        if (!pinned) return {};
+        if (t == 0x40) pcores.push_back(i);
+        else if (t == 0x20) ecores.push_back(i);
+        else return {};
+    }
+    if (pcores.empty() || ecores.empty()) return {};
+    vector<string> types((size_t)ncpu);
+    for (int c : pcores) types[(size_t)c] = "P";
+    split_atom_by_l3(pcores, ecores, ncpu, types);
+    return types;
+}
+#endif
 
 // ------------------------------------------------- RAPL via the perf PMU ----
 // /sys/class/powercap/.../energy_uj is 0400 root-only, but the very same
@@ -3932,17 +4183,23 @@ static vector<string> detect_core_types_linux(int ncpu) {
 //   power/energy-gpu/   PP1 = the integrated GPU
 //   power/energy-psys/  whole-SoC platform budget
 struct RaplPerfEvent {
-    int      fd      = -1;
+    // One counter per package.  The power PMU publishes a cpumask with one CPU
+    // per die/package; opening only CPU 0 measured socket 0, so a two-socket
+    // EPYC or Xeon read HALF its real power - and that figure then blocked the
+    // correct all-socket HSMP reading.  All or nothing: if any package cannot
+    // be opened, the event is not used.
+    vector<int>      fds;
+    vector<uint64_t> prev;
     double   scale   = 0.0;     // joules per raw count
-    uint64_t prev    = 0;
     int64_t  prev_ns = 0;
     bool     primed  = false;
     Opt      watts;
 
     bool open_event(const char* name) {
         long long type = 0;
-        if (!rd_ll("/sys/bus/event_source/devices/power/type", type)) return false;
-        string base = string("/sys/bus/event_source/devices/power/events/") + name;
+        const string pmu = "/sys/bus/event_source/devices/power";
+        if (!rd_ll(pmu + "/type", type)) return false;
+        string base = pmu + "/events/" + name;
         string cfg;
         if (!rd_str(base, cfg)) return false;            // event absent on this CPU
         size_t eq = cfg.find("event=");
@@ -3952,65 +4209,184 @@ struct RaplPerfEvent {
         if (rd_str(base + ".scale", sc)) scale = atof(sc.c_str());
         if (scale <= 0) return false;
 
-        struct perf_event_attr attr;
-        memset(&attr, 0, sizeof(attr));
-        attr.type           = (uint32_t)type;
-        attr.size           = sizeof(attr);
-        attr.config         = config;
-        attr.sample_type    = 0;
-        attr.inherit        = 0;
-        // RAPL events are system-wide only: pid = -1, cpu = 0.
-        fd = (int)syscall(__NR_perf_event_open, &attr, -1, 0, -1, 0);
-        return fd >= 0;
+        vector<int> cpus;
+        string mask;
+        if (rd_str(pmu + "/cpumask", mask)) parse_cpu_list(mask, cpus);
+        if (cpus.empty()) cpus.push_back(0);
+        // Kernels 7.0 to 7.4-rc2 (commit 525e0064f3d8, reverted by a74c332aaf46,
+        // Cc stable) made the powercap-registered power PMU - Panther Lake,
+        // Wildcat Lake and every TPMI Xeon - list EVERY CPU of the package in
+        // cpumask.  Summing one counter per listed CPU then read N times the
+        // real package power (~16x on a PTL laptop, ~72x on Diamond Rapids).
+        // Keep exactly one CPU per (package, die); if the topology cannot be
+        // read, the counter is not used at all.
+        {
+            set<pair<long long, long long>> seen;
+            vector<int> one;
+            for (int cpu : cpus) {
+                string t = "/sys/devices/system/cpu/cpu" + to_string(cpu) + "/topology/";
+                long long pkg = -1, die = 0;
+                if (!rd_ll(t + "physical_package_id", pkg)) {
+                    if (cpus.size() == 1) { one.push_back(cpu); break; }   // nothing to dedupe
+                    return false;
+                }
+                rd_ll(t + "die_id", die);
+                if (seen.insert({pkg, die}).second) one.push_back(cpu);
+            }
+            cpus.swap(one);
+        }
+        for (int cpu : cpus) {
+            struct perf_event_attr attr;
+            memset(&attr, 0, sizeof(attr));
+            attr.type   = (uint32_t)type;
+            attr.size   = sizeof(attr);
+            attr.config = config;
+            // RAPL events are system-wide only: pid = -1, one CPU per package.
+            int fd = (int)syscall(__NR_perf_event_open, &attr, -1, cpu, -1, 0);
+            if (fd < 0) { close_all(); return false; }
+            fds.push_back(fd);
+        }
+        prev.assign(fds.size(), 0);
+        return true;
     }
+    RaplPerfEvent() = default;
+    RaplPerfEvent(const RaplPerfEvent&) = delete;             // owns fds
+    RaplPerfEvent& operator=(const RaplPerfEvent&) = delete;
+    void close_all() { for (int fd : fds) close(fd); fds.clear(); }
     void sample() {
-        if (fd < 0) return;
-        uint64_t v = 0;
-        if (read(fd, &v, sizeof(v)) != (ssize_t)sizeof(v)) return;
+        if (fds.empty()) return;
+        vector<uint64_t> cur(fds.size(), 0);
+        for (size_t i = 0; i < fds.size(); i++)
+            if (read(fds[i], &cur[i], sizeof(uint64_t)) != (ssize_t)sizeof(uint64_t)) return;
         int64_t t = now_ns_mono();
         if (primed && t > prev_ns) {
-            double dj = (double)(v - prev) * scale;
+            double dj = 0;
+            for (size_t i = 0; i < fds.size(); i++) dj += (double)(cur[i] - prev[i]) * scale;
             double dt = (t - prev_ns) / 1e9;
             if (dt > 0 && dj >= 0) watts.set(dj / dt);
         }
-        prev = v; prev_ns = t; primed = true;
+        prev = cur; prev_ns = t; primed = true;
     }
-    ~RaplPerfEvent() { if (fd >= 0) close(fd); }
+    ~RaplPerfEvent() { close_all(); }
 };
 
 // ------------------------------------------- per-engine GPU busy (perf) -----
-// i915 and xe each register a perf PMU that counts per-engine busy time - the
-// same source intel_gpu_top uses, and far more informative than aggregate
-// RC6/gtidle residency.  Everything is discovered at runtime: the PMU
-// directory, the event list and the unit.  Only events whose .unit file says
-// "ns" are used, so a counter in ticks or an unknown unit is skipped rather
-// than misinterpreted.
+// i915 and xe each register a perf PMU with per-engine counters - the same
+// source intel_gpu_top / gputop use, and far more informative than aggregate
+// RC6/gtidle residency.  The two drivers count differently:
+//   i915  "rcs0-busy" etc., .unit "ns"      busy = d(busy ns) / d(wall ns)
+//   xe    "engine-active-ticks" and "engine-total-ticks", NO .unit file, one
+//         event per engine selected by config fields (gt, engine_class,
+//         engine_instance - bit positions published under format/)
+//                                            busy = d(active) / d(total)
+// xe has never had a "-busy" event, so on Battlemage and Panther Lake the old
+// ns-only rule silently dropped every engine.  An i915 event whose unit is not
+// ns is still skipped rather than misread.
 struct EnginePmu {
     string   label;                 // "rcs0", "vcs0", ...
-    int      fd      = -1;
-    uint64_t prev    = 0;
+    int      gt       = -1;         // xe: owning GT id; -1 for i915
+    int      fd       = -1;         // i915: busy ns     xe: active ticks
+    int      fd_total = -1;         // xe only: total ticks
+    uint64_t prev = 0, prev_total = 0;
     int64_t  prev_ns = 0;
     bool     primed  = false;
     Opt      busy_pct;
 
     void sample() {
         if (fd < 0) return;
-        uint64_t v = 0;
+        uint64_t v = 0, tot = 0;
         if (read(fd, &v, sizeof(v)) != (ssize_t)sizeof(v)) return;
+        if (fd_total >= 0 && read(fd_total, &tot, sizeof(tot)) != (ssize_t)sizeof(tot)) return;
         int64_t t = now_ns_mono();
         if (primed && t > prev_ns) {
-            double dbusy = (double)(v - prev);          // nanoseconds busy
-            double dwall = (double)(t - prev_ns);
-            if (dwall > 0) {
-                double p = 100.0 * dbusy / dwall;
-                if (p < 0) p = 0;
-                if (p > 100) p = 100;
-                busy_pct.set(p);
+            double p = -1;
+            if (fd_total >= 0) {
+                // Total ticks advance with wall time (GuC quanta); a total that
+                // did not move means GuC activity data is not initialised - no
+                // data, so no value.
+                double da = (double)(v - prev), dt = (double)(tot - prev_total);
+                if (dt > 0) p = 100.0 * da / dt;
+            } else {
+                double dwall = (double)(t - prev_ns);
+                if (dwall > 0) p = 100.0 * (double)(v - prev) / dwall;   // ns busy
             }
+            // A few percent over 100 is sampling jitter; far over is a glitch.
+            if (p >= 0 && p <= 105) busy_pct.set(p > 100 ? 100 : p);
         }
-        prev = v; prev_ns = t; primed = true;
+        prev = v; prev_total = tot; prev_ns = t; primed = true;
     }
 };
+
+// "config:12-19" -> shift 12, width 8.  Returns false for anything else.
+static bool pmu_format_field(const string& pmuDir, const char* name, int& shift, int& width) {
+    string f;
+    if (!rd_str(pmuDir + "/format/" + name, f) || f.rfind("config:", 0) != 0) return false;
+    int a = -1, b = -1;
+    if (sscanf(f.c_str() + 7, "%d-%d", &a, &b) < 1 || a < 0 || a > 63) return false;
+    if (b < a) b = a;
+    if (b > 63) return false;
+    shift = a; width = b - a + 1;
+    return true;
+}
+
+static uint64_t pmu_event_code(const string& cfg) {
+    size_t eq = cfg.find("event=");
+    if (eq == string::npos) eq = cfg.find("config=");
+    if (eq == string::npos) return UINT64_MAX;
+    eq = cfg.find('=', eq);
+    return strtoull(cfg.c_str() + eq + 1, nullptr, 0);
+}
+
+static int perf_open_raw(uint32_t type, uint64_t config) {
+    struct perf_event_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.type   = type;
+    attr.size   = sizeof(attr);
+    attr.config = config;
+    return (int)syscall(__NR_perf_event_open, &attr, -1, 0, -1, 0);
+}
+
+// xe: probe every (gt, class, instance).  xe_pmu's event_init rejects an
+// engine that does not exist (event_to_hwe -> -ENOENT), so the probe itself is
+// the engine list and no DRM query is needed.  Classes are
+// DRM_XE_ENGINE_CLASS_* from xe_drm.h.
+// Side effect, and it matters: xe_pmu_event_init() takes a runtime-PM
+// reference AND GT forcewake for every engine event, held until the event is
+// closed.  While these are open the GT cannot enter C6, so gtidle residency
+// stops advancing and "100 - idle" would read ~100% busy on an idle GPU.
+// The GT figures are therefore derived from these engine counters instead
+// whenever they are open (see linux_sample), and the row says so.
+static void discover_xe_engines(const string& pmuDir, uint32_t type, vector<EnginePmu>& out) {
+    string ca, ct;
+    if (!rd_str(pmuDir + "/events/engine-active-ticks", ca) ||
+        !rd_str(pmuDir + "/events/engine-total-ticks",  ct)) return;
+    uint64_t evA = pmu_event_code(ca), evT = pmu_event_code(ct);
+    if (evA == UINT64_MAX || evT == UINT64_MAX) return;
+    int evS = 0, evW = 12, gS = 60, gW = 4, cS = 20, cW = 8, iS = 12, iW = 8;
+    pmu_format_field(pmuDir, "event", evS, evW);
+    bool haveGt = pmu_format_field(pmuDir, "gt", gS, gW);
+    if (!pmu_format_field(pmuDir, "engine_class", cS, cW) ||
+        !pmu_format_field(pmuDir, "engine_instance", iS, iW)) return;
+    static const char* CLS[] = { "rcs", "bcs", "vcs", "vecs", "ccs" };
+    set<string> used;
+    for (uint64_t gt = 0; gt < (haveGt ? 4u : 1u); gt++)
+        for (uint64_t cls = 0; cls < 5; cls++)
+            for (uint64_t inst = 0; inst < 8; inst++) {
+                uint64_t base = (gt << gS) | (cls << cS) | (inst << iS);
+                int fa = perf_open_raw(type, base | (evA << evS));
+                if (fa < 0) {
+                    if (errno == EACCES || errno == EPERM) return;   // paranoid: give up quietly
+                    continue;       // fused-off instances leave gaps (vcs0, vcs2)
+                }
+                int ft = perf_open_raw(type, base | (evT << evS));
+                if (ft < 0) { close(fa); continue; }
+                EnginePmu e;
+                e.label = sfmt("%s%d", CLS[cls], (int)inst);
+                if (!used.insert(e.label).second) e.label += sfmt("/gt%d", (int)gt);
+                e.fd = fa; e.fd_total = ft; e.gt = (int)gt;
+                out.push_back(e);
+            }
+}
 
 // Finds the perf PMU belonging to one card: "i915_0000_03_00.0" /
 // "xe_0000_03_00.0" on multi-GPU kernels, or a bare "i915" on older ones.
@@ -4036,6 +4412,10 @@ static void discover_engine_pmus(const string& pmuDir, vector<EnginePmu>& out) {
     string edir = pmuDir + "/events";
     if (!dir_exists(edir)) return;
 
+    if (file_exists(edir + "/engine-active-ticks")) {     // xe
+        if (g_xe_engines) discover_xe_engines(pmuDir, (uint32_t)type, out);
+        return;
+    }
     for (auto& name : list_dir(edir)) {
         if (name.find('.') != string::npos) continue;        // ".unit" / ".scale"
         if (name.find("busy") == string::npos) continue;     // engine busy only
@@ -4142,12 +4522,87 @@ static void rapl_sample(vector<RaplDomain>& doms) {
     }
 }
 
+// ------------------------------------------------ AMD APU gpu_metrics v3.0 --
+// /sys/class/drm/cardN/device/gpu_metrics is a world-readable binary snapshot
+// of the SMU metrics table.  Format 3.0 is the APU layout used by Strix Point,
+// Krackan Point and Strix Halo (SMU 14.0.x) and later SMU 15 parts, and it is
+// the only unprivileged place that carries:
+//   - the GFX-only power (hwmon power1 on an APU is the whole SOCKET),
+//   - per-column NPU (IPU) activity and NPU power - read here, the NPU is not
+//     woken, unlike the amdxdna sensor ioctl,
+//   - per-core CPU temperatures (upstream k10temp binds Strix Halo only from
+//     6.18; Ubuntu backported it, so this is the fallback, not the rule).
+// Layout: include/kgd_pp_interface.h, struct gpu_metrics_v3_0, 264 bytes.  The
+// driver pre-fills the table with 0xFF, so an all-ones field is "not reported".
+// Units per smu14_driver_if_v14_0_0.h: temperatures centi-C, power mW,
+// activity % [0-100], clocks MHz.
+struct ApuMetrics {
+    bool ok = false;
+    Opt  core_temp_max_c;
+    Opt  gfx_w, ipu_w;
+    Opt  npu_util_pct, ipu_clk_mhz;
+};
+
+
+
+static ApuMetrics read_apu_metrics(const string& path) {
+    ApuMetrics m;
+    if (path.empty()) return m;
+    ifstream f(xr(path), std::ios::binary);
+    if (!f) return m;
+    vector<uint8_t> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (b.size() < 264) return m;
+    uint16_t size = (uint16_t)(b[0] | (b[1] << 8));
+    if (b[2] != 3 || b[3] != 0 || size < 264) return m;       // format 3, content 0 only
+    auto u16 = [&](size_t o) { return (uint32_t)(b[o] | (b[o + 1] << 8)); };
+    auto u32 = [&](size_t o) { return (uint32_t)b[o] | ((uint32_t)b[o + 1] << 8) |
+                                      ((uint32_t)b[o + 2] << 16) | ((uint32_t)b[o + 3] << 24); };
+    auto temp = [&](size_t o, Opt& out) {                     // centi-C
+        uint32_t v = u16(o);
+        if (v == 0xFFFF || v == 0) return;
+        double c = v / 100.0;                                   // centi-C
+        if (c > 0 && c < 150) out.set(c);
+    };
+    auto watts32 = [&](size_t o, Opt& out) {
+        uint32_t v = u32(o);
+        if (v == 0xFFFFFFFFu) return;
+        double w = v / 1000.0;                                  // mW
+        if (w >= 0 && w < 1000) out.set(w);
+    };
+    for (int i = 0; i < 16; i++) {
+        Opt t; temp(8 + 2 * (size_t)i, t);
+        if (t.has && (!m.core_temp_max_c.has || t.v > m.core_temp_max_c.v)) m.core_temp_max_c = t;
+    }
+    // NPU: mean of the per-column busy figures (offset 46, 8 columns).
+    // IpuBusy is 0-100 per the PMFW header and the AMD PMF driver's npu_busy.
+    // It is NOT rescaled by analogy with the GFX field (which older PMFW sent
+    // x100): that guess turned 25 % into 0.2 %.  A column above 100 makes the
+    // sample N/A instead.
+    {
+        double sum = 0; int n = 0; bool bad = false;
+        for (int i = 0; i < 8; i++) {
+            uint32_t v = u16(46 + 2 * (size_t)i);
+            if (v == 0xFFFF) continue;
+            if (v > 100) { bad = true; break; }
+            sum += v; n++;
+        }
+        if (n && !bad) m.npu_util_pct.set(sum / n);
+    }
+    { uint32_t v = u16(116); if (v != 0xFFFF) m.ipu_w.set(v / 1000.0); }
+    watts32(124, m.gfx_w);
+    // Time-filtered TARGET NPU clock: non-zero even while the NPU is gated,
+    // so the caller shows it only when the NPU is actually doing work.
+    { uint32_t v = u16(180); if (v != 0xFFFF && v > 0 && v < 10000) m.ipu_clk_mhz.set(v); }
+    m.ok = true;
+    return m;
+}
+
 // ---------------------------------------------------------------- GPU -------
 struct GtNode {
     string    label;             // tile0/gt0  |  i915  |  gt1
     string    residency_path;    // cumulative idle ms
     string    freq_act_path;     // frequency actually clocked (0 while parked in RC6)
-    string    freq_cur_path;     // requested frequency - the fallback when act is 0
+    string    freq_cur_path;     // GuC-requested frequency: NOT displayed (not a measurement)
     string    freq_max_path;
     long long prev_res_ms = -1;
     int64_t   prev_t_ns   = 0;
@@ -4160,8 +4615,7 @@ struct GpuCard {
     string          gtt_total_path, gtt_used_path;
     Opt             sclk_max_mhz;        // parsed once from pp_dpm_sclk
     string          pcie_bw_path;        // amdgpu pcie_bw
-    long long       prev_pcie_rx = -1, prev_pcie_tx = -1;
-    int64_t         prev_pcie_ns = 0;
+    string          metrics_path;        // amdgpu gpu_metrics (binary SMU table)
     vector<EnginePmu> engines;           // i915 / xe per-engine busy
     string          card;          // card0
     string          dev_path;      // /sys/class/drm/card0/device
@@ -4171,7 +4625,8 @@ struct GpuCard {
     string          hwmon;
     string          vram_total_path, vram_used_path;
     vector<GtNode>  gts;
-    long long       prev_energy_uj = -1;   // hwmon energy1_input fallback
+    string          energy_path;           // hwmon energy1_input (card) or energy2_input (pkg)
+    long long       prev_energy_uj = -1;   // hwmon energy fallback
     int64_t         prev_energy_t  = 0;
     string          render_node;           // /dev/dri/renderD*
     bool            discrete = false;
@@ -4179,13 +4634,53 @@ struct GpuCard {
     string          driver_desc;           // "Intel Xe2 Graphics"
     string          firmware_ver;          // "GuC 70.29.2  HuC 8.5.4"
     bool            identity_only = false; // listed, but this backend has no sensors for it
+    bool            ident_pending = false; // card was asleep at start: identify when awake
+    long long       prev_susp_ms  = -1;    // power/runtime_suspended_time at last sample
 };
+
+// device/power/runtime_status is a PM-core attribute: reading it never wakes
+// the device.  Almost everything else does - opening an amdgpu render node
+// always, every amdgpu sysfs read up to 6.12, every xe ioctl and gtidle read -
+// so a monitor that polls a sleeping hybrid-laptop dGPU keeps it awake and then
+// reports it as awake.  A suspended card is shown as such and left alone.
+static bool runtime_suspended(const string& dev_path) {
+    string st;
+    return rd_str(dev_path + "/power/runtime_status", st) && st == "suspended";
+}
+
+// Peak engine clock: the numerically last DPM level in pp_dpm_sclk.  Lines
+// look like "1: 2371Mhz *", and a deep-sleep "S:" line shifts every index, so
+// parse the values and never the indices.
+static Opt amd_sclk_max(const string& dev) {
+    ifstream f(xr(dev + "/pp_dpm_sclk"));
+    string line; double mx = 0;
+    while (getline(f, line)) {
+        size_t c = line.find(':');
+        if (c == string::npos) continue;
+        double v = atof(line.c_str() + c + 1);
+        if (v > mx) mx = v;
+    }
+    return mx > 0 ? Opt(mx) : Opt();
+}
+
+static void identify_card(GpuCard& gc) {
+    string node = render_node_for_bus(gc.bus_id);
+    gc.render_node = node;
+    DrmIdent id = node.empty() ? DrmIdent() : drm_ident(node);
+    if (!id.ok && file_exists("/dev/dri/" + gc.card)) id = drm_ident("/dev/dri/" + gc.card);
+    if (id.ok) {
+        gc.driver_ver  = sfmt("%s %d.%d.%d", id.name.c_str(), id.major, id.minor, id.patch);
+        gc.driver_desc = id.desc;
+        if (gc.driver.empty()) gc.driver = id.name;
+    }
+    gc.ident_pending = false;
+}
 
 // `nvml_ok` says whether NVML actually loaded.  When it did, NVIDIA cards are
 // left to it; when it did not - the kernel driver is bound but libnvidia-ml.so.1
 // is missing, which is routine inside containers - the card is still listed here
 // so the user sees the hardware rather than an empty table.
-static void discover_gpus(vector<GpuCard>& out, bool nvml_ok) {
+static void discover_gpus(vector<GpuCard>& out, const set<string>& nvml_bus) {
     const string drm = "/sys/class/drm";
     if (!dir_exists(drm)) return;
     for (auto& n : list_dir(drm)) {
@@ -4203,8 +4698,14 @@ static void discover_gpus(vector<GpuCard>& out, bool nvml_ok) {
 
         // NVIDIA cards are reported through NVML, which knows far more about
         // them than DRM does; listing them here as well would double-count.
+        // A card is left to NVML only when NVML actually returned a handle
+        // for that PCI address.  NVML loading is not enough: a pre-Turing GPU
+        // under a 590+ driver, a GPU the user cannot open, or one hidden by a
+        // container's cgroup would otherwise vanish from the table.
         if (gc.driver == "nvidia" || gc.driver == "nvidia-drm") {
-            if (nvml_ok) continue;
+            string b = gc.bus_id;
+            for (auto& ch : b) ch = (char)tolower((unsigned char)ch);
+            if (nvml_bus.count(b)) continue;
             gc.identity_only = true;      // name and bus id only; NVML has the rest
         }
         // On Jetson Orin /sys/class/drm/card* is the Tegra *display* controller,
@@ -4213,6 +4714,7 @@ static void discover_gpus(vector<GpuCard>& out, bool nvml_ok) {
         if (gc.driver == "tegra" || gc.driver == "tegra-udrm" || gc.driver == "tegra-drm") continue;
 
         gc.hwmon    = hwmon_under(dev, gc.driver);   // "amdgpu" / "xe" / "i915"
+        const bool asleep = runtime_suspended(dev);
 
         // ---- amdgpu: a direct sensor surface, no residency arithmetic ----
         if (gc.driver == "amdgpu") {
@@ -4227,20 +4729,8 @@ static void discover_gpus(vector<GpuCard>& out, bool nvml_ok) {
                 gc.gtt_total_path = dev + "/mem_info_gtt_total";
                 gc.gtt_used_path  = dev + "/mem_info_gtt_used";
             }
-            // Peak engine clock: the numerically last DPM level in pp_dpm_sclk.
-            // Lines look like "1: 2371Mhz *", and a deep-sleep "S:" line shifts
-            // every index, so parse the values and never the indices.
-            {
-                ifstream f(dev + "/pp_dpm_sclk");
-                string line; double mx = 0;
-                while (getline(f, line)) {
-                    size_t c = line.find(':');
-                    if (c == string::npos) continue;
-                    double v = atof(line.c_str() + c + 1);
-                    if (v > mx) mx = v;
-                }
-                if (mx > 0) gc.sclk_max_mhz.set(mx);
-            }
+            if (file_exists(dev + "/gpu_metrics")) gc.metrics_path = dev + "/gpu_metrics";
+            if (!asleep) gc.sclk_max_mhz = amd_sclk_max(dev);   // else read once awake
         }
 
         // ---- xe driver: device/tileN/gtM/gtidle/idle_residency_ms ----
@@ -4321,30 +4811,27 @@ static void discover_gpus(vector<GpuCard>& out, bool nvml_ok) {
 
         string v4, d4;
         pci_ids_of(dev, v4, d4);
-        string pretty = prefer_bracketed(pci_name_lookup(v4, d4));
+        // Compiled-in table first, installed pci.ids second.  Ours is generated from a
+        // recent upstream and normalised; the installed copy is of arbitrary vintage and
+        // routinely a year behind, and it is the fallback that covers silicon newer than
+        // our snapshot.
         string builtin = gpu_name_from_tables(v4, d4);
-        if (!pretty.empty() && !is_generic_gpu_name(pretty))
-            gc.name = tidy_name(pretty);                       // pci.ids knows the model
-        else if (!builtin.empty())
-            gc.name = vendor_pretty(v4) + " " + builtin;        // curated fallback
+        string pretty  = prefer_bracketed(pci_name_lookup(v4, d4));
+        if (!builtin.empty())
+            gc.name = vendor_pretty(v4) + " " + builtin;
+        else if (!pretty.empty() && !is_generic_gpu_name(pretty))
+            gc.name = tidy_name(pretty);
         else if (!v4.empty())
             gc.name = vendor_pretty(v4) + " Graphics [" + v4 + ":" + d4 + "]";
         else
             gc.name = "Graphics Device";
         // ---- driver identity (DRM_IOCTL_VERSION on the render node) ----
-        {
-            string node = render_node_for_bus(gc.bus_id);
-            gc.render_node = node;
-            DrmIdent id = node.empty() ? DrmIdent() : drm_ident(node);
-            if (!id.ok && file_exists("/dev/dri/" + n)) id = drm_ident("/dev/dri/" + n);
-            if (id.ok) {
-                gc.driver_ver  = sfmt("%s %d.%d.%d", id.name.c_str(), id.major, id.minor, id.patch);
-                gc.driver_desc = id.desc;
-                if (gc.driver.empty()) gc.driver = id.name;
-            }
-        }
+        // Opening the node wakes a sleeping card, so a suspended one is
+        // identified on the first sample that finds it awake.
+        if (asleep) { gc.ident_pending = true; gc.render_node = render_node_for_bus(gc.bus_id); }
+        else        identify_card(gc);
         // ---- GuC / HuC firmware (debugfs, root only - best effort) ----
-        {
+        if (!asleep) {
             string dbg = debugfs_dri_dir(gc.bus_id);
             if (!dbg.empty()) {
                 string guc, huc;
@@ -4365,16 +4852,60 @@ static void discover_gpus(vector<GpuCard>& out, bool nvml_ok) {
         // A card with a VRAM memory region is discrete.  boot_vga is a weaker
         // signal (a headless dGPU is not boot_vga either), so use the query.
         if (gc.is_amd) {
-            // An APU's "VRAM" is a small BIOS carveout; a real card has GiBs.
-            Opt vt;
-            if (!gc.vram_total_path.empty() &&
-                rd_opt_ll(gc.vram_total_path, vt, 1.0 / (1024.0 * 1024.0)))
-                gc.discrete = vt.v > 2048.0;
+            // The gpu_metrics format says it outright: 1.x is the dGPU layout,
+            // 2.x and 3.x are APU layouts.  The VRAM size is only a fallback -
+            // a Strix Halo configured with a 64-96 GiB carveout would otherwise
+            // pass for a discrete card and have its socket power shown as GPU power.
+            int fmt = 0;
+            if (!gc.metrics_path.empty() && !asleep) {
+                ifstream mf(xr(gc.metrics_path), std::ios::binary);
+                unsigned char hdr[4] = {0, 0, 0, 0};
+                if (mf.read((char*)hdr, 4)) fmt = hdr[2];
+            }
+            string v4a, d4a;
+            pci_ids_of(dev, v4a, d4a);
+            // MI300A is an APU (Zen 4 cores on the package, AMD_IS_APU) that
+            // nevertheless uses the 1.x dGPU metrics layout, so its hwmon power1
+            // is socket power too.  The one exception to the format rule.
+            if (d4a == "74a0")               gc.discrete = false;
+            else if (fmt == 2 || fmt == 3)   gc.discrete = false;
+            else if (fmt == 1)               gc.discrete = true;
+            else if (file_exists(dev + "/mem_info_vram_vendor")) {     // stat only: no wake
+                // amdgpu hides this attribute when no VRAM vendor is known,
+                // which is always the case on an APU (gfx9+ integrated system
+                // info never sets one), so its presence means a real card.
+                // gmc v6-v8 (Polaris and older) never set a vendor either, so
+                // those still fall through to the size test below.
+                gc.discrete = true;
+            } else if (asleep) {
+                // amdgpu runtime-suspends discrete boards only (BOCO/BACO);
+                // an APU's iGPU stays up while the system runs.
+                gc.discrete = true;
+            } else {
+                // An APU's "VRAM" is usually a small BIOS carveout; a real card has GiBs.
+                Opt vt;
+                if (!gc.vram_total_path.empty() &&
+                    rd_opt_ll(gc.vram_total_path, vt, 1.0 / (1024.0 * 1024.0)))
+                    gc.discrete = vt.v > 2048.0;
+            }
         } else {
-            VramInfo vi = query_vram(gc.render_node, gc.driver);
-            gc.discrete = vi.total_mib.has && vi.total_mib.v > 0;
+            // xe / i915 only: the query ioctl numbers mean something else to
+            // other DRM drivers (nvidia-drm when NVML is missing, for one).
+            VramInfo vi;
+            if (asleep)
+                // i915 and xe register hwmon only for discrete cards (both
+                // return early for !IS_DGFX), and the hwmon dir is a stat away.
+                gc.discrete = !gc.hwmon.empty();
+            else {
+                if (gc.driver == "xe" || gc.driver == "i915") vi = query_vram(gc.render_node, gc.driver);
+                gc.discrete = vi.total_mib.has && vi.total_mib.v > 0;
+            }
         }
         if (gc.bus_id.empty()) gc.bus_id = NA;
+        if (!gc.is_amd && !gc.hwmon.empty()) {
+            if      (file_exists(gc.hwmon + "/energy1_input")) gc.energy_path = gc.hwmon + "/energy1_input";
+            else if (file_exists(gc.hwmon + "/energy2_input")) gc.energy_path = gc.hwmon + "/energy2_input";
+        }
         if (!gc.is_amd)
             discover_engine_pmus(find_gpu_pmu_dir(gc.driver, gc.bus_id), gc.engines);
         else if (file_exists(dev + "/pcie_bw"))
@@ -4476,10 +5007,15 @@ static void read_ina_rails(vector<PowerRail>& out) {
         if (!dir_exists(hw)) continue;
         for (auto& hn : list_dir(hw)) {
             string h = hw + "/" + hn;
-            for (int c = 1; c <= 7; c++) {
+            // INA3221: channels 1-3 are the rails (in1-3 bus mV, curr1-3 mA).
+            // in4-in6 are SHUNT voltages in microvolts and curr4 the summed
+            // current, so "in4 x curr4" is not a rail - it fabricated a
+            // plausible ~20 W "ch4".  INA219/226/238 have one rail: in1 is the
+            // bus voltage (in0 is the shunt), power1 the product in uW.
+            const int maxc = is3221 ? 3 : 1;
+            for (int c = 1; c <= maxc; c++) {
                 string label;
                 rd_str(sfmt("%s/in%d_label", h.c_str(), c), label);
-                if (c == 7) continue;                    // "sum of shunt voltages", not a rail
                 if (label == "NC") continue;             // not connected
                 long long uw = 0;
                 PowerRail r;
@@ -4514,15 +5050,24 @@ static bool rail_mentions(const string& label, const char* what) {
     for (auto& c : l) c = (char)toupper((unsigned char)c);
     return l.find(what) != string::npos;
 }
+// Whole "_"-separated token: "CV" in VDD_CPU_CV, never inside another word.
+static bool rail_token(const string& label, const char* what) {
+    string l = "_" + label + "_";
+    for (auto& c : l) c = (char)toupper((unsigned char)c);
+    return l.find("_" + string(what) + "_") != string::npos;
+}
 
 static RailDomain rail_domain(const string& label) {
     bool cpu = rail_mentions(label, "CPU");
     bool gpu = rail_mentions(label, "GPU");
     if (cpu && gpu) return RAIL_OTHER;          // e.g. VDD_CPU_GPU_CV - shared
-    if (cpu) return RAIL_CPU;                   // VDD_CPU, VDD_CPU_CV
-    // VDD_GPU_SOC covers the GPU and the SOC island together, but the GPU is the
-    // dominant consumer and NVIDIA's own tools attribute it to the GPU.
-    if (gpu) return RAIL_GPU;
+    // VDD_GPU_SOC (AGX Orin) feeds the GPU AND the SOC island, so claiming it
+    // as GPU power overstates the GPU.  A rail that names the SOC beside the
+    // CPU or GPU is shown, labelled, and never claimed as either device's draw.
+    // VDD_CPU_CV likewise feeds the CV engines (DLA / PVA) with the CPU.
+    bool shared = rail_mentions(label, "SOC") || rail_token(label, "CV");
+    if (cpu) return shared ? RAIL_OTHER : RAIL_CPU;   // VDD_CPU
+    if (gpu) return shared ? RAIL_OTHER : RAIL_GPU;   // VDD_GPU
     return RAIL_OTHER;
 }
 
@@ -4531,21 +5076,35 @@ static string rail_note(const string& label) {
     RailDomain d = rail_domain(label);
     if (d == RAIL_OTHER && rail_mentions(label, "CPU") && rail_mentions(label, "GPU"))
         return "  (shared CPU+GPU rail)";
-    if (d == RAIL_GPU && rail_mentions(label, "SOC"))
+    if (d == RAIL_OTHER && rail_mentions(label, "GPU") && rail_mentions(label, "SOC"))
         return "  (GPU + SOC island)";
+    if (d == RAIL_OTHER && rail_mentions(label, "CPU") && rail_mentions(label, "SOC"))
+        return "  (CPU + SOC island)";
+    if (d == RAIL_OTHER && rail_mentions(label, "CPU") && rail_token(label, "CV"))
+        return "  (CPU + CV engines)";
     return "";
 }
 
 // A rail named VIN / POM_5V_IN / VDD_IN is the board total and REPLACES the
 // module rails; only when none exists is summing them correct.
-static Opt total_rail_watts(const vector<PowerRail>& rails) {
+// AGX Orin has no single input rail: module power is the HV input (VDD_GPU_SOC
+// + VDD_CPU_CV) plus the MV input VIN_SYS_5V0, and VDDQ_VDD2_1V8AO is nested
+// INSIDE VIN_SYS_5V0 - so a plain sum counts it twice.
+static Opt total_rail_watts(const vector<PowerRail>& rails, string* what = nullptr) {
     static const char* TOTALS[] = { "VIN", "POM_5V_IN", "VDD_IN" };
+    if (what) *what = "board input (VIN rail)";
     for (const char* want : TOTALS)
         for (const auto& r : rails)
             if (r.label == want) return Opt(r.watts);
     if (rails.empty()) return Opt();
+    bool mv = false;
+    for (const auto& r : rails) if (r.label == "VIN_SYS_5V0") mv = true;
     double sum = 0;
-    for (const auto& r : rails) sum += r.watts;
+    for (const auto& r : rails) {
+        if (mv && r.label.rfind("VDDQ", 0) == 0) continue;     // inside VIN_SYS_5V0
+        sum += r.watts;
+    }
+    if (what) *what = mv ? "module input (sum of input rails)" : "sum of monitored rails";
     return Opt(sum);
 }
 
@@ -4565,9 +5124,15 @@ static Opt total_rail_watts(const vector<PowerRail>& rails) {
 static Opt grace_cpu_watts(string& label_out, Opt& cap_out) {
     const string base = "/sys/class/hwmon";
     if (!dir_exists(base)) return Opt();
-    double watts = 0, cap = 0;
-    int    found = 0;
-    bool   haveCap = false;
+    // NVIDIA's Grace tuning guide: "Grace Power Socket N" is the socket TOTAL
+    // (CPU rail + DRAM + SoC); "CPU Power Socket N" is the CPU rail only, and is
+    // contained in the former; "Module Power Socket N" adds the GPU and its HBM.
+    // Two buckets, summed per bucket, never across - adding Grace and CPU
+    // meters counted the CPU rail twice (~150 W for a ~100 W socket).
+    double w[2] = {0, 0}, cp[2] = {0, 0};
+    int    nf[2] = {0, 0};
+    bool   hc[2] = {false, false};
+    string first[2];
     for (auto& n : list_dir(base)) {
         string h = base + "/" + n;
         string p = h + "/device";
@@ -4583,20 +5148,28 @@ static Opt grace_cpu_watts(string& label_out, Opt& cap_out) {
         // "Grace Power Socket 0" / "CPU Power" - but never "Module Power",
         // which on GH200 covers the GPU and its HBM as well.
         if (u.find("MODULE") != string::npos) continue;
-        if (u.find("CPU") == string::npos && u.find("GRACE") == string::npos) continue;
-        // A Grace CPU Superchip publishes one meter per socket.  Returning the
-        // first would report half the package draw as the whole CPU's, so every
-        // matching meter is summed.
-        watts += (double)uw / 1e6;
-        found++;
+        int b;
+        if (u.find("GRACE") != string::npos || u.find("TOTAL") != string::npos) b = 0;
+        else if (u.find("CPU") != string::npos)                                  b = 1;
+        else continue;
+        // A Grace CPU Superchip publishes one meter per socket; every socket
+        // in the chosen bucket is summed.
+        w[b] += (double)uw / 1e6;
+        nf[b]++;
         Opt c;
-        if (rd_opt_ll(p + "/power1_cap", c, 1e-6) && c.has) { cap += c.v; haveCap = true; }
-        if (found == 1) label_out = oem;
+        if (rd_opt_ll(p + "/power1_cap", c, 1e-6) && c.has) { cp[b] += c.v; hc[b] = true; }
+        if (nf[b] == 1) first[b] = oem;
     }
-    if (found == 0) return Opt();
-    if (found > 1)  label_out = sfmt("%d CPU power meters (summed)", found);
-    if (haveCap) cap_out.set(cap);
-    return Opt(watts);
+    // The socket total only when it covers at least as many sockets as the
+    // CPU-rail meters do - a box where one socket publishes only "CPU Power"
+    // would otherwise be half-summed and labelled as the total.
+    int b = (nf[0] && nf[0] >= nf[1]) ? 0 : 1;
+    if (nf[b] == 0) return Opt();
+    const char* what = b == 0 ? "socket total incl. DRAM" : "CPU rail only";
+    label_out = nf[b] > 1 ? sfmt("%d sockets summed, %s", nf[b], what)
+                          : first[b] + " (" + what + ")";
+    if (hc[b]) cap_out.set(cp[b]);
+    return Opt(w[b]);
 }
 
 // ---------------------------------------------------------------- NPU -------
@@ -4608,7 +5181,7 @@ struct NpuDev {
     string    driver;
     string    bus_id;
     string    hwmon;
-    string    busy_path;         // npu_busy_time_us (microseconds, kernel 6.10+)
+    string    busy_path;         // npu_busy_time_us (microseconds, kernel 6.11+)
     string    rt_active_path;    // power/runtime_active_time (milliseconds, always present)
     string    devnode;           // /dev/accel/accelN
     string    driver_ver;        // /sys/module/intel_vpu/version
@@ -4636,13 +5209,18 @@ static void discover_npus(vector<NpuDev>& out) {
             if (file_exists(d.path + c))     { d.busy_path = d.path + c;     break; }
             if (file_exists(d.dev_path + c)) { d.busy_path = d.dev_path + c; break; }
         }
-        // Runtime-PM fallback for kernels older than 6.10, which have no
+        // Runtime-PM fallback for kernels older than 6.11, which have no
         // npu_busy_time_us.  Units are milliseconds, and it measures "device
         // resumed" rather than "jobs in flight", so it is only a coarse proxy.
-        if (file_exists(d.dev_path + "/power/runtime_active_time"))
-            d.rt_active_path = d.dev_path + "/power/runtime_active_time";
-        else if (file_exists(d.path + "/power/runtime_active_time"))
-            d.rt_active_path = d.path + "/power/runtime_active_time";
+        // Never for amdxdna: it holds the NPU awake for a 5 s autosuspend
+        // delay after every job (and opening the node wakes it on 6.14-6.18),
+        // so "resumed" time read ~90-100% on an NPU doing 10 ms of work.
+        if (d.driver != "amdxdna") {
+            if (file_exists(d.dev_path + "/power/runtime_active_time"))
+                d.rt_active_path = d.dev_path + "/power/runtime_active_time";
+            else if (file_exists(d.path + "/power/runtime_active_time"))
+                d.rt_active_path = d.path + "/power/runtime_active_time";
+        }
 
         d.devnode = "/dev/accel/" + n;
         if (!file_exists(d.devnode)) d.devnode.clear();
@@ -4651,11 +5229,6 @@ static void discover_npus(vector<NpuDev>& out) {
             // lives behind DRM_IOCTL_AMDXDNA_GET_INFO / QUERY_SENSORS.
             rd_str("/sys/module/amdxdna/version", d.driver_ver);
             rd_str(d.dev_path + "/fw_version", d.firmware_ver);
-            string vbnv, dtype;
-            rd_str(d.dev_path + "/vbnv", vbnv);
-            rd_str(d.dev_path + "/device_type", dtype);
-            if (!vbnv.empty()) d.name = "AMD " + tidy_name(vbnv);
-            (void)dtype;
         } else {
             rd_str("/sys/module/intel_vpu/version", d.driver_ver);
             if (d.driver_ver.empty()) rd_str("/sys/module/ivpu/version", d.driver_ver);
@@ -4668,8 +5241,17 @@ static void discover_npus(vector<NpuDev>& out) {
                 rd_str(dbg + "/fw_name", d.firmware_ver);
         }
 
-        // Nominal core clock via the ivpu GET_PARAM ioctl (no root needed).
-        if (!d.devnode.empty()) {
+        // Maximum core clock via the ivpu GET_PARAM ioctl (no root needed) -
+        // but only where it means "maximum" and nothing better exists:
+        //  * ivpu only.  The same ioctl number on amdxdna is CREATE_HWCTX.
+        //  * kernel 6.9+.  On 6.8 CORE_CLOCK_RATE returned the LIVE PLL clock
+        //    (or 0 when the NPU slept), which would land in the max column.
+        //  * not when npu_max_frequency_mhz / freq/hw_max_freq exist (6.15+):
+        //    sysfs already has it, and closing an ivpu fd wakes the NPU.
+        bool sysfsMax = file_exists(d.path + "/npu_max_frequency_mhz") ||
+                        file_exists(d.dev_path + "/npu_max_frequency_mhz") ||
+                        file_exists(d.dev_path + "/freq/hw_max_freq");
+        if (!d.devnode.empty() && d.driver == "intel_vpu" && !sysfsMax && kernel_at_least(6, 9)) {
             int fd = open(d.devnode.c_str(), O_RDONLY | O_CLOEXEC);
             if (fd >= 0) {
                 XpuIvpuParam p;
@@ -4683,12 +5265,18 @@ static void discover_npus(vector<NpuDev>& out) {
 
         string v4, d4;
         pci_ids_of(d.dev_path, v4, d4);
-        string pretty  = prefer_bracketed(pci_name_lookup(v4, d4));
+        // Same order as the GPU path: compiled-in table first, installed pci.ids second.
         string builtin = gpu_name_from_tables(v4, d4);
-        if (!pretty.empty() && !is_generic_gpu_name(pretty))
-            d.name = tidy_name(pretty);
-        else if (!builtin.empty())
+        string pretty  = prefer_bracketed(pci_name_lookup(v4, d4));
+        if (v4 == "1022") {
+            string vbnv;
+            rd_str(d.dev_path + "/vbnv", vbnv);
+            builtin = amd_npu_name(vbnv, d4);
+        }
+        if (!builtin.empty())
             d.name = vendor_pretty(v4) + " " + builtin;
+        else if (!pretty.empty() && !is_generic_gpu_name(pretty))
+            d.name = tidy_name(pretty);
         else if (!v4.empty())
             d.name = vendor_pretty(v4) + " NPU [" + v4 + ":" + d4 + "]";
         else
@@ -4709,6 +5297,10 @@ struct LinuxState {
     NvmlState             nvml;            // NVIDIA: GeForce, datacenter, GB10, Thor
     TegraGpu              tegra;           // Jetson Orin (no NVML on JetPack 5/6)
     bool                  have_ina = false;   // Jetson power rails present
+    bool                  cpu_amd  = false;   // vendor_id AuthenticAMD (or Hygon)
+    bool                  cpu_hygon = false;  // vendor_id HygonGenuine
+    int                   cpu_family = -1, cpu_model = -1;
+    bool                  zen6_max_hidden = false;   // kernel max_freq was a placeholder
     string                cpu_name = "CPU";
     string                cpu_gov  = "";
     string                kernel   = "";
@@ -4725,6 +5317,19 @@ static void linux_init(LinuxState& st) {
         ifstream f(xr(cpuinfo));
         string line;
         while (getline(f, line)) {
+            if (line.rfind("vendor_id", 0) == 0 &&
+                (line.find("AuthenticAMD") != string::npos || line.find("HygonGenuine") != string::npos))
+                st.cpu_amd = true;      // Hygon uses AMD's RAPL MSRs too
+            if (line.rfind("vendor_id", 0) == 0 && line.find("HygonGenuine") != string::npos)
+                st.cpu_hygon = true;
+            if (line.rfind("cpu family", 0) == 0) {
+                size_t c = line.find(':');
+                if (c != string::npos) st.cpu_family = atoi(line.c_str() + c + 1);
+            }
+            if (line.rfind("model", 0) == 0 && line.rfind("model name", 0) != 0) {
+                size_t c = line.find(':');
+                if (c != string::npos) st.cpu_model = atoi(line.c_str() + c + 1);
+            }
             if (line.rfind("model name", 0) == 0) {
                 size_t c = line.find(':');
                 if (c != string::npos) st.cpu_name = tidy_cpu_name(line.substr(c + 1));
@@ -4750,12 +5355,31 @@ static void linux_init(LinuxState& st) {
             rd_opt_ll("/sys/devices/system/cpu/cpu" + to_string(i) + "/cpufreq/cpuinfo_max_freq",
                       st.core_max_mhz[(size_t)i], 1.0 / 1000.0);
         st.core_types = detect_core_types_linux(ncpu);
+        if (st.core_types.empty()) st.core_types = detect_core_types_intel_cpuid(ncpu);
         if (st.core_types.empty()) st.core_types = detect_core_types_amd(ncpu);
+        // Zen 6 client parts: Linux 7.4 (4817d3e2b90d, b3f9051ae263) feeds
+        // amd-pstate a HARDCODED max_freq for every SKU - 5025 / 3524 / 2399 MHz
+        // for P / E / LP cores, "temporary hardcoded values" per the commit -
+        // so a lower SKU reads the flagship's clock.  Those exact values on a
+        // Zen 6 part are therefore not a rated maximum and are dropped.
+        bool zen6 = st.cpu_amd && !st.cpu_hygon && st.cpu_family == 0x1A &&
+                    ((st.cpu_model >= 0x50 && st.cpu_model <= 0x5F) ||
+                     (st.cpu_model >= 0x80 && st.cpu_model <= 0xAF) ||
+                     (st.cpu_model >= 0xC0 && st.cpu_model <= 0xCF) ||
+                     (st.cpu_model >= 0xD8 && st.cpu_model <= 0xEF));
+        if (zen6)
+            for (auto& m : st.core_max_mhz)
+                if (m.has && (m.v == 5025.0 || m.v == 3524.0 || m.v == 2399.0)) {
+                    m = Opt();
+                    st.zen6_max_hidden = true;
+                }
     }
 
     discover_rapl(st.rapl);
-    // Only worth opening when the sysfs counters are unreadable.
-    if (g_rapl_blocked) {
+    // Only worth opening when the sysfs counters are unreadable - or absent:
+    // upstream 6.8-6.11 has no powercap for Zen 5 and Ubuntu's 6.8 none for
+    // Arrow Lake-U, while the perf power PMU covers every Zen by feature flag.
+    if (g_rapl_blocked || !g_rapl_present) {
         st.perf_pkg.open_event("energy-pkg");
         st.perf_gpu.open_event("energy-gpu");
         st.perf_pkg.sample();
@@ -4763,13 +5387,19 @@ static void linux_init(LinuxState& st) {
     }
     // NVML first: whether it loaded decides how NVIDIA DRM cards are handled.
     nvml_init(st.nvml);
-    discover_gpus(st.gpus, st.nvml.lib.ok);
+    {
+        set<string> nvbus;
+        for (const auto& ng : st.nvml.gpus) if (!ng.bus_id.empty()) nvbus.insert(ng.bus_id);
+        discover_gpus(st.gpus, nvbus);
+    }
     discover_npus(st.npus);
     discover_tegra_gpu(st.tegra);
     {
         vector<PowerRail> probe;
         read_ina_rails(probe);
-        st.have_ina = !probe.empty();
+        // INA2xx parts are common far beyond Jetson (Raspberry Pi power HATs,
+        // dev boards); their rails are only interpreted on a Tegra platform.
+        st.have_ina = platform_is_tegra() && !probe.empty();
     }
 
     // ---- software stack inventory ----
@@ -4795,7 +5425,10 @@ static void linux_init(LinuxState& st) {
                 if (g.discrete || g.identity_only) { primary = &g; break; }
             }
             if (primary) {
-                v.gpu_driver      = primary->driver_ver;
+                // A card asleep at start has not been opened yet; its driver
+                // name still says what is bound.
+                v.gpu_driver      = !primary->driver_ver.empty() ? primary->driver_ver
+                                                                 : primary->driver;
                 v.gpu_driver_desc = primary->driver_desc;
                 v.gpu_firmware    = primary->firmware_ver;
                 const string& d   = primary->driver;
@@ -4824,6 +5457,12 @@ static void linux_init(LinuxState& st) {
         }
         v.level_zero     = soname_version("libze_loader");
         v.level_zero_gpu = soname_version("libze_intel_gpu");
+        // Ubuntu 26.04 also ships the legacy runtime (Gen12 / Alchemist era)
+        // as its own soname; a machine with only that one has a GPU backend.
+        if (v.level_zero_gpu.empty()) {
+            string legacy = soname_version("libze_intel_gpu_legacy1");
+            if (!legacy.empty()) v.level_zero_gpu = legacy + " (legacy)";
+        }
         v.level_zero_npu = soname_version("libze_intel_npu");
         if (v.level_zero_npu.empty())                       // renamed in NPU driver 1.16.0
             v.level_zero_npu = soname_version("libze_intel_vpu");
@@ -4831,16 +5470,26 @@ static void linux_init(LinuxState& st) {
 
     st.prev_cpu = read_proc_stat();
     rapl_sample(st.rapl);
-    // prime GPU / NPU residency counters
-    for (auto& g : st.gpus)
+    // Prime every delta-based GPU counter here.  The default run is a single
+    // sample one interval after init, so a counter first read in linux_sample()
+    // would never produce a value in that mode.
+    for (auto& g : st.gpus) {
+        rd_ll(g.dev_path + "/power/runtime_suspended_time", g.prev_susp_ms);
+        if (runtime_suspended(g.dev_path)) continue;     // priming would wake it
         for (auto& gt : g.gts) {
             long long v;
             if (rd_ll(gt.residency_path, v)) { gt.prev_res_ms = v; gt.prev_t_ns = now_ns_mono(); }
         }
+        for (auto& e : g.engines) e.sample();
+        long long uj;
+        if (!g.energy_path.empty() && rd_ll(g.energy_path, uj)) {
+            g.prev_energy_uj = uj; g.prev_energy_t = now_ns_mono();
+        }
+    }
     for (auto& n : st.npus) {
         long long v;
         if (!n.busy_path.empty() && rd_ll(n.busy_path, v)) { n.prev_busy_us = v; n.prev_t_ns = now_ns_mono(); }
-        // Prime the runtime-PM fallback too, otherwise a pre-6.10 kernel would
+        // Prime the runtime-PM fallback too, otherwise a pre-6.11 kernel would
         // report N/A for the whole of a --once run.
         if (!n.rt_active_path.empty() && rd_ll(n.rt_active_path, v)) {
             n.prev_rt_ms = v; n.prev_rt_t_ns = now_ns_mono();
@@ -4852,11 +5501,19 @@ static void linux_sample(LinuxState& st, Sample& s) {
     s.platform  = "Linux";
     s.host_note = "kernel " + (st.kernel.empty() ? string(NA) : st.kernel);
     s.versions  = st.versions;
-    if (g_rapl_blocked && (st.perf_pkg.watts.has || st.perf_gpu.watts.has))
+    rapl_sample(st.rapl);
+    st.perf_pkg.sample();
+    st.perf_gpu.sample();
+    if (st.perf_pkg.watts.has || st.perf_gpu.watts.has)
         s.power_hint.clear();          // the perf PMU is supplying watts: nothing to warn about
     else if (g_rapl_blocked)
-        s.power_hint = "power needs root - RAPL energy_uj is 0400 (CVE-2020-8694).  "
-                       "Run 'sudo xpu-top', or set kernel.perf_event_paranoid=0.";
+        // Without root the watts come from the perf "power" PMU, which needs
+        // CAP_PERFMON (Ubuntu's default perf_event_paranoid is 4).  The
+        // per-binary capability is the narrowest of the three fixes, so it is
+        // named first.
+        s.power_hint = "CPU watts need root or CAP_PERFMON (RAPL energy_uj is 0400, CVE-2020-8694).  "
+                       "Once: sudo setcap cap_perfmon+ep \"$(command -v xpu-top)\"  "
+                       "(or install.sh --perfmon) - or run 'sudo xpu-top'.";
     else if (!g_rapl_present && XPU_X86)
         // RAPL is an x86 interface.  Telling a Grace or Jetson user to load
         // intel_rapl_msr would just send them chasing a module that will never
@@ -4864,9 +5521,16 @@ static void linux_sample(LinuxState& st, Sample& s) {
         s.power_hint = "no RAPL domains under /sys/class/powercap "
                        "(load intel_rapl_msr / intel_rapl_common).";
 
-    rapl_sample(st.rapl);
-    st.perf_pkg.sample();
-    st.perf_gpu.sample();
+
+    // One read of the AMD APU's SMU metrics table per sample, shared by the
+    // CPU (temperature fallback), the iGPU (GFX-only power) and the XDNA NPU.
+    ApuMetrics apu;
+    const GpuCard* apuCard = nullptr;       // the card the table came from
+    for (const auto& gc : st.gpus)
+        if (gc.is_amd && !gc.discrete && !gc.metrics_path.empty()) {
+            apu = read_apu_metrics(gc.metrics_path);
+            if (apu.ok) { apuCard = &gc; break; }
+        }
 
     // ------------------------------------------------------------- CPU -----
     Device cpu;
@@ -4882,6 +5546,10 @@ static void linux_sample(LinuxState& st, Sample& s) {
     auto cur = read_proc_stat();
     if (cur.count("cpu") && st.prev_cpu.count("cpu"))
         cpu.util_pct.set(cpu_delta_pct(st.prev_cpu["cpu"], cur["cpu"]));
+    // Below this share of the interval a core has almost certainly had no
+    // scheduler tick in the last 20 ms, so its reported clock is not a measurement.
+    const double CPU_IDLE_CLOCK_PCT = 2.0;
+    int idle_cores = 0;
     for (int i = 0; ; i++) {
         string key = "cpu" + to_string(i);
         if (!cur.count(key)) break;
@@ -4891,13 +5559,22 @@ static void linux_sample(LinuxState& st, Sample& s) {
         if ((size_t)i < st.core_types.size()) su.core_type = st.core_types[(size_t)i];
         if ((size_t)i < st.core_max_mhz.size()) su.clock_max_mhz = st.core_max_mhz[(size_t)i];
         if (st.prev_cpu.count(key)) su.util_pct.set(cpu_delta_pct(st.prev_cpu[key], cur[key]));
-        // amd-pstate implements no .get, so scaling_cur_freq falls back to the
-        // nominal TSC frequency on an idle CPU - a wrong-but-plausible number.
-        // cpuinfo_avg_freq returns EINVAL instead of lying, so prefer it.
+        // On x86 both cpuinfo_avg_freq (6.15+) and scaling_cur_freq end in
+        // arch_freq_get_on_cpu(), which computes APERF/MPERF over the LAST
+        // SCHEDULER TICK.  A CPU that has been idle for more than 20 ms has no
+        // recent tick, so the function falls back to the last requested
+        // frequency or plain cpu_khz (the base clock) - a stale, plausible
+        // number.  amd-pstate-epp documents its value as "stale" for the same
+        // reason.  A core that was idle for the whole interval therefore gets
+        // N/A rather than a figure that was never measured.
         Opt f;
         if (rd_opt_ll("/sys/devices/system/cpu/" + key + "/cpufreq/cpuinfo_avg_freq", f, 1.0/1000.0) ||
             rd_opt_ll("/sys/devices/system/cpu/" + key + "/cpufreq/scaling_cur_freq", f, 1.0/1000.0))
             su.clock_mhz = f;
+        if (XPU_X86 && su.util_pct.has && su.util_pct.v < CPU_IDLE_CLOCK_PCT) {
+            su.clock_mhz = Opt();
+            idle_cores++;
+        }
         cpu.subs.push_back(su);
     }
     st.prev_cpu = cur;
@@ -4910,7 +5587,9 @@ static void linux_sample(LinuxState& st, Sample& s) {
         for (auto& su : cpu.subs)
             if (su.clock_max_mhz.has && su.clock_max_mhz.v > mx) { mx = su.clock_max_mhz.v; haveMax = true; }
         if (haveMax) cpu.clock_max_mhz.set(mx);
-        if (!cpu.clock_cur_mhz.has) {                   // fallback: /proc/cpuinfo "cpu MHz"
+        // /proc/cpuinfo "cpu MHz" is the same arch_freq_get_on_cpu() value, so
+        // it is only a fallback where no core was excluded as idle.
+        if (!cpu.clock_cur_mhz.has && idle_cores == 0) {   // fallback: /proc/cpuinfo "cpu MHz"
             ifstream f("/proc/cpuinfo");
             string line; double s2 = 0; int c2 = 0;
             while (getline(f, line)) {
@@ -4923,6 +5602,20 @@ static void linux_sample(LinuxState& st, Sample& s) {
         }
     }
 
+    if (st.zen6_max_hidden) {
+        SubUnit su;
+        su.owner = "CPU";
+        su.name  = "max clock: kernel reports a placeholder (Zen 6)";
+        cpu.subs.push_back(su);
+    }
+    if (idle_cores > 0) {
+        SubUnit su;
+        su.owner = "CPU";
+        su.name  = sfmt("clock: N/A on %d idle core%s (not measurable)",
+                        idle_cores, idle_cores == 1 ? "" : "s");
+        cpu.subs.push_back(su);
+    }
+
     // memory
     system_mem_mib(cpu.mem_total_mib, cpu.mem_used_mib);
 
@@ -4930,6 +5623,14 @@ static void linux_sample(LinuxState& st, Sample& s) {
     {
         string hw = hwmon_by_name({"coretemp", "k10temp", "zenpower"});
         bool got = false;
+        // Hygon: k10temp readings were judged unusable and the driver dropped
+        // Hygon (08e6615c909b, Cc stable); an older kernel still binds it.
+        if (st.cpu_hygon && !hw.empty()) {
+            string nm;
+            rd_str(hw + "/name", nm);
+            if (nm == "k10temp") hw.clear();
+        }
+        bool pkg_invalid = false;   // coretemp: package sensor present but invalid
         if (!hw.empty()) {
             // Intel coretemp labels the package "Package id 0".  k10temp labels
             // channel 0 "Tctl" and, only on the handful of Zen 1/2 parts that
@@ -4938,9 +5639,16 @@ static void linux_sample(LinuxState& st, Sample& s) {
             Opt tctl, tdie, pkg;
             for (int i = 1; i <= 8; i++) {
                 long long mv;
-                if (!rd_ll(hw + "/temp" + to_string(i) + "_input", mv)) continue;
                 string lbl;
                 rd_str(hw + "/temp" + to_string(i) + "_label", lbl);
+                if (!rd_ll(hw + "/temp" + to_string(i) + "_input", mv)) {
+                    // Linux 7.4 (f63aaa529cbc, Cc stable): coretemp returns
+                    // -ENODATA when the hardware valid bit is clear instead of
+                    // a low, plausible value.  That is an answer - "no valid
+                    // reading" - and no other zone is substituted for it.
+                    if (lbl.find("Package") != string::npos) pkg_invalid = true;
+                    continue;
+                }
                 if      (lbl == "Tdie")                        tdie.set(mv / 1000.0);
                 else if (lbl == "Tctl")                        tctl.set(mv / 1000.0);
                 else if (lbl.find("Package") != string::npos)  pkg.set(mv / 1000.0);
@@ -4949,6 +5657,24 @@ static void linux_sample(LinuxState& st, Sample& s) {
             if      (tdie.has) { cpu.temp_c = tdie; got = true; }
             else if (tctl.has) { cpu.temp_c = tctl; got = true; }
             else if (pkg.has)  { cpu.temp_c = pkg;  got = true; }
+        }
+        // Upstream k10temp binds Strix Halo only from 6.18 (Ubuntu backports
+        // it, 6.8.0 included); where it is missing, the SMU
+        // table still carries per-core temperatures.
+        if (!got && apu.core_temp_max_c.has) {
+            cpu.temp_c = apu.core_temp_max_c;
+            got = true;
+            SubUnit su;
+            su.owner = "CPU";
+            su.name  = "temp: hottest core, from APU gpu_metrics";
+            cpu.subs.push_back(su);
+        }
+        if (!got && pkg_invalid) {
+            got = true;                    // stays N/A, on purpose
+            SubUnit su;
+            su.owner = "CPU";
+            su.name  = "temp: package sensor reports no valid reading";
+            cpu.subs.push_back(su);
         }
         if (!got) {
             // Zone numbering is not contiguous, and the names are platform
@@ -5000,7 +5726,13 @@ static void linux_sample(LinuxState& st, Sample& s) {
             }
             SubUnit su;
             su.owner   = "CPU";
-            su.name    = "rapl:" + d.name + (d.readable ? "" : "  (needs root)");
+            su.name    = "rapl:" + d.name;
+            // On AMD the powercap "core" zone is NOT all cores: the driver reads
+            // MSR_AMD_CORE_ENERGY_STATUS on the package's lead CPU only, so it
+            // is the energy of that ONE core.  Presenting it as core power
+            // would understate a 16-core load by an order of magnitude.
+            if (st.cpu_amd && d.name == "core") su.name += " (one core only)";
+            if (!d.readable) su.name += "  (needs root)";
             su.power_w = d.watts;
             cpu.subs.push_back(su);
         }
@@ -5011,6 +5743,30 @@ static void linux_sample(LinuxState& st, Sample& s) {
         else if (psysLim.has) cpu.power_limit_w = psysLim;
 
         for (auto& d : st.rapl) if (d.name == "psys" && d.watts.has) s.system_power_w = d.watts;  // JSON only
+    }
+
+    // ---- AMD EPYC: HSMP socket power and power LIMIT (kernel 6.16+) ----
+    // AMD RAPL has no power-limit register, so on EPYC the cap was always N/A.
+    // amd_hsmp_hwmon exposes per-socket power1_input and power1_cap (both
+    // 0444/0644, microwatts, no root).  Socket power is used only where RAPL
+    // gave nothing; the cap fills the Cap column.
+    if (st.cpu_amd) {
+        double pw = 0, cap = 0; int np = 0, nc = 0, sock = 0;
+        for (const auto& hw : hwmons_named("amd_hsmp_hwmon")) {
+            Opt p, c;
+            if (rd_opt_ll(hw + "/power1_input", p, 1e-6)) { pw  += p.v; np++; }
+            if (rd_opt_ll(hw + "/power1_cap",   c, 1e-6) && c.v > 0) { cap += c.v; nc++; }
+            sock++;
+        }
+        if (sock > 0 && (np == sock || nc == sock)) {
+            SubUnit su;
+            su.owner = "CPU";
+            su.name  = sfmt("hsmp: %d socket%s", sock, sock == 1 ? "" : "s");
+            if (np == sock) su.power_w.set(pw);
+            cpu.subs.push_back(su);
+            if (!cpu.power_w.has && np == sock)       cpu.power_w.set(pw);
+            if (!cpu.power_limit_w.has && nc == sock) cpu.power_limit_w.set(cap);
+        }
     }
 
     // ---- ARM CPU power: Grace ACPI power meter, or Jetson INA rails ----
@@ -5041,11 +5797,14 @@ static void linux_sample(LinuxState& st, Sample& s) {
                 if (rail_domain(r.label) == RAIL_CPU && !cpu.power_w.has)
                     cpu.power_w.set(r.watts);
             }
-            Opt tot = total_rail_watts(rails);
+            string what;
+            Opt tot = total_rail_watts(rails, &what);
             if (tot.has) {
                 SubUnit su;
                 su.owner   = "CPU";
-                su.name    = "board total (all rails)";
+                // Only a VIN-style rail is the board input; a sum covers just
+                // the rails that happen to have a monitor.
+                su.name    = what;
                 su.power_w = tot;
                 cpu.subs.push_back(su);
             }
@@ -5082,7 +5841,12 @@ static void linux_sample(LinuxState& st, Sample& s) {
             // unexplained N/As.
             SubUnit su;
             su.owner = "GPU" + to_string(gidx);
-            su.name  = "sensors need NVML - install libnvidia-ml.so.1";
+            // NVML loaded but returned no handle for this address: the GPU is
+            // outside the driver's support list (pre-Turing on 590+ needs the
+            // 580 legacy branch; Blackwell needs the open kernel module), or
+            // this user / container may not open it.
+            su.name  = st.nvml.lib.ok ? "NVML has no handle (driver branch/permission)"
+                                      : "sensors need NVML - install libnvidia-ml.so.1";
             g.subs.push_back(su);
             g.driver   = "nvidia";
             g.mem_kind = NA;
@@ -5090,6 +5854,42 @@ static void linux_sample(LinuxState& st, Sample& s) {
             gidx++;
             continue;
         }
+
+        // A suspend between two samples invalidates every delta baseline: xe's
+        // gtidle residency and its hwmon energy accumulator restart in D3cold,
+        // and a delta across that gap read an idle GT as ~50 % busy and could
+        // turn a counter reset into tens of watts.  runtime_suspended_time is
+        // a PM-core attribute (no wake) and changes whenever the card slept,
+        // even if it suspended and resumed entirely between two samples.
+        {
+            long long sus = -1;
+            rd_ll(gc.dev_path + "/power/runtime_suspended_time", sus);
+            bool slept = runtime_suspended(gc.dev_path) ||
+                         (sus >= 0 && gc.prev_susp_ms >= 0 && sus != gc.prev_susp_ms);
+            gc.prev_susp_ms = sus;
+            if (slept) {
+                for (auto& gt : gc.gts) gt.prev_res_ms = -1;
+                gc.prev_energy_uj = -1;
+                for (auto& e : gc.engines) e.primed = false;
+            }
+        }
+        // Asleep: say so and touch nothing else - any further read would wake
+        // the card and the row would then describe the monitor's own effect.
+        if (runtime_suspended(gc.dev_path)) {
+            SubUnit su;
+            su.owner = "GPU" + to_string(gidx);
+            su.name  = "runtime-suspended (not woken to read)";
+            g.subs.push_back(su);
+            g.mem_kind = gc.discrete ? "Dedicated" : "Shared";
+            s.devices.push_back(g);
+            gidx++;
+            continue;
+        }
+        if (gc.ident_pending) {
+            identify_card(gc);
+            g.driver_ver = gc.driver_ver;
+        }
+        if (gc.is_amd && !gc.sclk_max_mhz.has) gc.sclk_max_mhz = amd_sclk_max(gc.dev_path);
 
         if (gc.is_amd) {
             // amdgpu reports activity directly from the SMU.  Every sensor read
@@ -5113,23 +5913,86 @@ static void linux_sample(LinuxState& st, Sample& s) {
                 if (rd_opt_ll(gc.vram_total_path, vt, B2M)) g.mem_total_mib = vt;
                 if (rd_opt_ll(gc.vram_used_path,  vu, B2M)) g.mem_used_mib  = vu;
             } else if (!gc.gtt_total_path.empty()) {
-                // On an APU the carveout is not the usable pool - GTT is.
-                Opt gt, gu;
-                if (rd_opt_ll(gc.gtt_total_path, gt, B2M)) g.mem_total_mib = gt;
-                if (rd_opt_ll(gc.gtt_used_path,  gu, B2M)) g.mem_used_mib  = gu;
-                g.mem_kind = "GTT";
+                // On an APU the carveout is not the usable pool - GTT is.  The
+                // two are separate pools and are never added together; the
+                // carveout gets its own line so neither is hidden.
+                // Whichever pool is larger takes the row: normally GTT (half of
+                // RAM by default), but a Strix Halo set up with a 64-96 GiB
+                // carveout does its real work in the carveout.
+                Opt gt, gu, vt, vu;
+                rd_opt_ll(gc.gtt_total_path, gt, B2M);
+                rd_opt_ll(gc.gtt_used_path,  gu, B2M);
+                if (!gc.vram_total_path.empty()) {
+                    rd_opt_ll(gc.vram_total_path, vt, B2M);
+                    rd_opt_ll(gc.vram_used_path,  vu, B2M);
+                }
+                bool carveMain = vt.has && vt.v > 0 && (!gt.has || vt.v > gt.v);
+                const Opt& mt = carveMain ? vt : gt;
+                const Opt& mu = carveMain ? vu : gu;
+                const Opt& ot = carveMain ? gt : vt;
+                const Opt& ou = carveMain ? gu : vu;
+                g.mem_total_mib = mt;
+                g.mem_used_mib  = mu;
+                g.mem_kind = carveMain ? "Carveout" : "GTT";
+                if (ot.has && ot.v > 0) {
+                    const char* other = carveMain ? "GTT" : "VRAM carveout";
+                    SubUnit su;
+                    su.owner = "GPU" + to_string(gidx);
+                    su.name  = ou.has ? sfmt("%s %.0f / %.0f MiB (separate pool)", other, ou.v, ot.v)
+                                      : sfmt("%s %.0f MiB (separate pool)", other, ot.v);
+                    g.subs.push_back(su);
+                }
             }
             if (gc.sclk_max_mhz.has) g.clock_max_mhz = gc.sclk_max_mhz;
             if (!gc.hwmon.empty()) {
                 Opt f;
                 if (rd_opt_ll(gc.hwmon + "/freq1_input", f, 1e-6) && f.v > 0) g.clock_cur_mhz = f;
+                // RDNA4 exposes only power1_average (1 W steps); older boards
+                // only power1_input.  On an APU either one is the SOCKET power -
+                // CPU + GPU + NPU (the amdgpu hwmon ABI: "On APUs this includes
+                // the CPU") - so there it is shown as a socket line and the GPU
+                // row takes the GFX-only figure from gpu_metrics, or N/A.
                 Opt p;
-                if      (rd_opt_ll(gc.hwmon + "/power1_average", p, 1e-6) && p.v > 0) g.power_w = p;
-                else if (rd_opt_ll(gc.hwmon + "/power1_input",   p, 1e-6) && p.v > 0) g.power_w = p;
+                bool haveP = (rd_opt_ll(gc.hwmon + "/power1_average", p, 1e-6) && p.v > 0) ||
+                             (rd_opt_ll(gc.hwmon + "/power1_input",   p, 1e-6) && p.v > 0);
                 Opt cap;
-                if (rd_opt_ll(gc.hwmon + "/power1_cap", cap, 1e-6) && cap.v > 0) g.power_limit_w = cap;
+                bool haveCap = rd_opt_ll(gc.hwmon + "/power1_cap", cap, 1e-6) && cap.v > 0;
+                if (gc.discrete) {
+                    if (haveP)   g.power_w       = p;
+                    if (haveCap) g.power_limit_w = cap;
+                } else {
+                    if (apu.gfx_w.has && apuCard == &gc) {
+                        g.power_w = apu.gfx_w;
+                        SubUnit su;
+                        su.owner = "GPU" + to_string(gidx);
+                        su.name  = "power: GFX only (gpu_metrics)";
+                        su.power_w = apu.gfx_w;
+                        g.subs.push_back(su);
+                    }
+                    if (haveP) {
+                        SubUnit su;
+                        su.owner = "GPU" + to_string(gidx);
+                        su.name  = "socket power, PPT (not the GPU alone)";
+                        su.power_w = p;
+                        g.subs.push_back(su);
+                    }
+                    if (haveCap) {
+                        SubUnit su;
+                        su.owner = "GPU" + to_string(gidx);
+                        su.name  = "socket power limit (PPT)";
+                        su.power_w = cap;
+                        g.subs.push_back(su);
+                    }
+                    if (!g.power_w.has) {
+                        SubUnit su;
+                        su.owner = "GPU" + to_string(gidx);
+                        su.name  = "power: APU reports socket power only";
+                        g.subs.push_back(su);
+                    }
+                }
                 Opt dflt;
-                if (rd_opt_ll(gc.hwmon + "/power1_cap_default", dflt, 1e-6) && dflt.v > 0) {
+                if (gc.discrete &&
+                    rd_opt_ll(gc.hwmon + "/power1_cap_default", dflt, 1e-6) && dflt.v > 0) {
                     if (!g.power_limit_w.has) g.power_limit_w = dflt;
                     SubUnit su;
                     su.owner = "GPU" + to_string(gidx);
@@ -5160,25 +6023,20 @@ static void linux_sample(LinuxState& st, Sample& s) {
                     g.subs.push_back(su);
                 }
             }
-            // pcie_bw: "<rx packets> <tx packets> <max payload bytes>" since boot.
+            // pcie_bw: "<rx packets> <tx packets> <max payload bytes>" counted over
+            // the LAST SECOND (amdgpu_pm.c DOC: pcie_bw) - the driver resets the
+            // counters and sleeps for one second inside the read.  It is not a
+            // since-boot counter, so two reads must not be subtracted.  Packets x
+            // max payload is an upper bound, and the label says so.
             if (!gc.pcie_bw_path.empty()) {
                 ifstream f(gc.pcie_bw_path);
                 long long rx = 0, tx = 0, mps = 0;
-                if (f >> rx >> tx >> mps && mps > 0) {
-                    int64_t tn = now_ns_mono();
-                    if (gc.prev_pcie_rx >= 0 && tn > gc.prev_pcie_ns) {
-                        double dt = (tn - gc.prev_pcie_ns) / 1e9;
-                        double mb = ((double)(rx - gc.prev_pcie_rx) +
-                                     (double)(tx - gc.prev_pcie_tx)) * (double)mps
-                                    / (1024.0 * 1024.0);
-                        if (dt > 0 && mb >= 0) {
-                            SubUnit su;
-                            su.owner = "GPU" + to_string(gidx);
-                            su.name  = sfmt("pcie bandwidth %.0f MiB/s", mb / dt);
-                            g.subs.push_back(su);
-                        }
-                    }
-                    gc.prev_pcie_rx = rx; gc.prev_pcie_tx = tx; gc.prev_pcie_ns = tn;
+                if (f >> rx >> tx >> mps && mps > 0 && rx >= 0 && tx >= 0) {
+                    double mb = ((double)rx + (double)tx) * (double)mps / (1024.0 * 1024.0);
+                    SubUnit su;
+                    su.owner = "GPU" + to_string(gidx);
+                    su.name  = sfmt("pcie bandwidth <= %.0f MiB/s (last 1 s)", mb);
+                    g.subs.push_back(su);
                 }
             }
             {
@@ -5206,6 +6064,18 @@ static void linux_sample(LinuxState& st, Sample& s) {
             g.subs.push_back(su);
         }
 
+        // xe engine events hold GT forcewake (see discover_xe_engines), so
+        // while they are open C6 residency says nothing: each GT's figure is
+        // then the busiest engine on it, and the card's the busiest overall.
+        bool xeHeld = false;
+        for (const auto& e : gc.engines) if (e.fd_total >= 0) { xeHeld = true; break; }
+        if (xeHeld) {
+            SubUnit su;
+            su.owner = "GPU" + to_string(gidx);
+            su.name  = "util: busiest engine (PMU keeps GT out of C6)";
+            g.subs.push_back(su);
+        }
+
         int64_t t = now_ns_mono();
         double bestUtil = -1, actSum = 0, maxSum = 0;
         int actCnt = 0, maxCnt = 0;
@@ -5213,9 +6083,20 @@ static void linux_sample(LinuxState& st, Sample& s) {
             SubUnit su;
             su.owner = "GPU" + to_string(gidx);
             su.name  = gt.label;
+            if (xeHeld) {
+                size_t k = gt.label.rfind("gt");
+                int id = k == string::npos ? -1 : atoi(gt.label.c_str() + k + 2);
+                double m = -1;
+                for (const auto& e : gc.engines)
+                    if (e.gt == id && e.busy_pct.has && e.busy_pct.v > m) m = e.busy_pct.v;
+                if (m >= 0) {
+                    su.util_pct.set(m);
+                    if (m > bestUtil) bestUtil = m;
+                }
+            }
             long long res;
             if (rd_ll(gt.residency_path, res)) {
-                if (gt.prev_res_ms >= 0) {
+                if (gt.prev_res_ms >= 0 && !xeHeld) {
                     double dwall = (t - gt.prev_t_ns) / 1e6;   // ms
                     double dres  = (double)(res - gt.prev_res_ms);
                     if (dwall > 0) {
@@ -5230,23 +6111,26 @@ static void linux_sample(LinuxState& st, Sample& s) {
                 gt.prev_res_ms = res;
                 gt.prev_t_ns   = t;
             }
-            // act_freq reads 0 while the GT is parked in RC6; the requested
-            // frequency (cur_freq) is the meaningful number then.
+            // act_freq is the measured clock and reads 0 while the GT is
+            // gated.  cur_freq is only what GuC REQUESTED, so falling back to
+            // it for a gated GT printed a clock nothing was running at - the
+            // GPU twin of the stale idle-CPU clock.  Gated means N/A.
             Opt f;
-            bool haveF = !gt.freq_act_path.empty() && rd_opt_ll(gt.freq_act_path, f);
-            if ((!haveF || f.v <= 0) && !gt.freq_cur_path.empty()) {
-                Opt c;
-                if (rd_opt_ll(gt.freq_cur_path, c) && c.v > 0) { f = c; haveF = true; }
-            }
-            if (haveF) {
-                su.clock_mhz = f; actSum += f.v; actCnt++;
-            }
+            if (!gt.freq_act_path.empty() && rd_opt_ll(gt.freq_act_path, f) && f.v > 0)
+                su.clock_mhz = f;
             Opt fm;
-            if (!gt.freq_max_path.empty() && rd_opt_ll(gt.freq_max_path, fm)) { maxSum = max(maxSum, fm.v); maxCnt++; }
+            if (!gt.freq_max_path.empty()) rd_opt_ll(gt.freq_max_path, fm);
+            // The row describes the primary GT (gt0, the render/compute GT;
+            // list order puts it first).  Averaging it with the media GT mixed
+            // two unrelated clock domains into a number neither runs at.
+            if (&gt == &gc.gts.front()) {
+                if (su.clock_mhz.has) { actSum = su.clock_mhz.v; actCnt = 1; }
+                if (fm.has)           { maxSum = fm.v;           maxCnt = 1; }
+            }
             g.subs.push_back(su);
         }
         if (bestUtil >= 0) g.util_pct.set(bestUtil);
-        if (actCnt) g.clock_cur_mhz.set(actSum / actCnt);
+        if (actCnt) g.clock_cur_mhz.set(actSum);
         if (maxCnt) g.clock_max_mhz.set(maxSum);
 
         // ---- VRAM ----
@@ -5254,7 +6138,8 @@ static void linux_sample(LinuxState& st, Sample& s) {
         // ioctl on the render node.  Total needs no privileges; "used" is
         // gated on CAP_PERFMON in both xe and i915.
         {
-            VramInfo vi = query_vram(gc.render_node, gc.driver);
+            VramInfo vi;
+            if (gc.driver == "xe" || gc.driver == "i915") vi = query_vram(gc.render_node, gc.driver);
             if (vi.total_mib.has) g.mem_total_mib = vi.total_mib;
             if (vi.used_mib.has)  g.mem_used_mib  = vi.used_mib;
             if (!vi.total_mib.has && !gc.vram_total_path.empty()) {
@@ -5280,17 +6165,34 @@ static void linux_sample(LinuxState& st, Sample& s) {
             // not milliwatts, and treating it as such reported a 220 W card at
             // 220000 W on any driver that implements _input but not _average.
             else if (rd_opt_ll(gc.hwmon + "/power1_input", p, 1e-6)) { g.power_w = p; gotPower = true; }
-            else {
+            else if (!gc.energy_path.empty()) {
+                // xe registers no power*_input at all - energy is its power
+                // source: energy1 = card (Battlemage), energy2 = package (the
+                // only channel on DG2 under xe).  The sub-unit says which.
                 long long uj;
-                if (rd_ll(gc.hwmon + "/energy1_input", uj)) {
+                if (rd_ll(gc.energy_path, uj)) {
                     int64_t tn = now_ns_mono();
                     if (gc.prev_energy_uj >= 0) {
                         double dt = (tn - gc.prev_energy_t) / 1e9;
                         long long du = uj - gc.prev_energy_uj;
-                        if (dt > 0 && du >= 0) { g.power_w.set((du / 1e6) / dt); gotPower = true; }
+                        double w = dt > 0 ? (du / 1e6) / dt : -1;
+                        // xe returns 0 when its telemetry read fails, and keeps a
+                        // 32-bit accumulator with no reset handling: a 0 after a
+                        // non-zero reading, or an implausible jump, is not power.
+                        bool glitch = (uj == 0 && gc.prev_energy_uj > 0) || w > 1500.0;
+                        if (dt > 0 && du >= 0 && !glitch) { g.power_w.set(w); gotPower = true; }
+                        // A glitch must not become the baseline either, or the
+                        // next delta spans the whole accumulated counter.
+                        if (glitch) uj = -1;
                     }
                     gc.prev_energy_uj = uj;
                     gc.prev_energy_t  = tn;
+                }
+                if (gotPower && gc.energy_path.find("energy2") != string::npos) {
+                    SubUnit su;
+                    su.owner = "GPU" + to_string(gidx);
+                    su.name  = "power: package channel (no card channel)";
+                    g.subs.push_back(su);
                 }
             }
             // hwmon semantics (drivers/gpu/drm/xe/xe_hwmon.c):
@@ -5315,22 +6217,48 @@ static void linux_sample(LinuxState& st, Sample& s) {
                 su.power_w = v;
                 g.subs.push_back(su);
             }
-            for (int i = 1; i <= 4; i++) {
-                Opt tc;
-                if (rd_opt_ll(gc.hwmon + "/temp" + to_string(i) + "_input", tc, 1e-3)) { g.temp_c = tc; break; }
+            // Match temperatures by label.  Battlemage on xe has no temp1 at
+            // all: temp2 is "pkg", temp3 "vram" (6.15+), temp4+ per-channel
+            // memory sensors (7.0+).  "pkg" is the row value; the rest are
+            // listed.  Unlabelled drivers fall back to the first sensor.
+            {
+                Opt first, pkg;
+                for (int i = 1; i <= 24; i++) {        // xe: 1 + 4 + 16 vram channels
+                    Opt tc;
+                    string ti = gc.hwmon + "/temp" + to_string(i);
+                    if (!rd_opt_ll(ti + "_input", tc, 1e-3)) continue;
+                    string lbl;
+                    rd_str(ti + "_label", lbl);
+                    if (!first.has) first = tc;
+                    if (lbl == "pkg" || lbl == "package") { if (!pkg.has) pkg = tc; continue; }
+                    if (!lbl.empty()) {
+                        SubUnit su;
+                        su.owner = "GPU" + to_string(gidx);
+                        su.name  = "temp " + lbl + sfmt(" %.0fC", tc.v);
+                        g.subs.push_back(su);
+                    }
+                }
+                g.temp_c = pkg.has ? pkg : first;
             }
-            Opt fan;
-            if (rd_opt_ll(gc.hwmon + "/fan1_input", fan) && fan.v > 0) {
+            for (int i = 1; i <= 3; i++) {            // BMG boards: up to 3 fans (6.16+)
+                Opt fan;
+                if (!rd_opt_ll(gc.hwmon + "/fan" + to_string(i) + "_input", fan) || fan.v <= 0) continue;
                 SubUnit su;
                 su.owner = "GPU" + to_string(gidx);
-                su.name  = sfmt("fan %.0f RPM", fan.v);
+                su.name  = sfmt("fan%d %.0f RPM", i, fan.v);
                 g.subs.push_back(su);
             }
         }
         // Some builds register the GT sensor as a top-level hwmon named after
         // the driver rather than hanging it off the PCI device.
-        if (!g.temp_c.has) {
+        // Guarded hard: on a Panther Lake + Arc machine both cards are "xe",
+        // and a name-only match would hand the iGPU the dGPU's temperature and
+        // power.  i915/xe register hwmon for discrete cards only, and a hwmon
+        // whose device link names another card is never borrowed.
+        if (!g.temp_c.has && gc.discrete) {
             string hw = hwmon_by_name({ gc.driver, "i915", "xe" });
+            string owner = hw.empty() ? string() : read_link_base(hw + "/device");
+            if (!owner.empty() && owner != gc.bus_id) hw.clear();
             if (!hw.empty()) {
                 Opt tc;
                 for (int i = 1; i <= 4 && !g.temp_c.has; i++)
@@ -5339,7 +6267,9 @@ static void linux_sample(LinuxState& st, Sample& s) {
                 if (!gotPower && rd_opt_ll(hw + "/power1_average", p, 1e-6)) { g.power_w = p; gotPower = true; }
             }
         }
-        if (!gotPower) {
+        if (!gotPower && !gc.discrete) {
+            // Integrated GPUs only: RAPL uncore is the iGPU's power plane, so a
+            // dGPU whose own reading failed must stay N/A, not take the iGPU's.
             // i915/xe hwmon is dGPU-only (both drivers return early for !IS_DGFX),
             // so an integrated GPU's power comes from the RAPL "uncore" domain
             // (PP1), which is exactly the graphics power plane.  Its own PL1
@@ -5382,6 +6312,31 @@ static void linux_sample(LinuxState& st, Sample& s) {
     for (auto& ng : st.nvml.gpus) {
         Device g;
         nvml_fill_device(st.nvml, ng, g, gidx);
+        // Jetson Thor: NVML on JetPack 7 reports power, temperature and clocks
+        // as "Not supported for Jetson" (Thor developer guide r39.2.1).  The
+        // same quantities exist in sysfs: GPC devfreq (Hz) and the module's
+        // INA3221 channel VDD_GPU, documented as "power consumed by GPU".
+        // Used only where NVML left the field empty.
+        unsigned did = ng.pci_dev_id >> 16;
+        if ((did == 0x2b00 || did == 0x3400) && tegra_is_thor()) {
+            const string df = "/sys/class/devfreq/gpu-gpc-0";
+            if (!g.clock_cur_mhz.has) rd_opt_ll(df + "/cur_freq", g.clock_cur_mhz, 1e-6);
+            if (!g.clock_max_mhz.has) rd_opt_ll(df + "/max_freq", g.clock_max_mhz, 1e-6);
+            if (!g.power_w.has && st.have_ina) {
+                vector<PowerRail> rails;
+                read_ina_rails(rails);
+                for (const auto& r : rails)
+                    if (r.label == "VDD_GPU") {
+                        g.power_w.set(r.watts);
+                        SubUnit su;
+                        su.owner   = "GPU" + to_string(gidx);
+                        su.name    = "power: VDD_GPU rail (NVML has none on Jetson)";
+                        su.power_w = g.power_w;
+                        g.subs.push_back(su);
+                        break;
+                    }
+            }
+        }
         s.devices.push_back(g);
         gidx++;
     }
@@ -5491,7 +6446,7 @@ static void linux_sample(LinuxState& st, Sample& s) {
                 nd.prev_t_ns    = t;
             }
         }
-        // Fallback for kernels without npu_busy_time_us (< 6.10): runtime-PM
+        // Fallback for kernels without npu_busy_time_us (< 6.11): runtime-PM
         // active time, in milliseconds.  Coarser - it counts "device resumed",
         // not "jobs executing" - so it is only used when the precise counter
         // is missing, and the sub-unit row says which source was used.
@@ -5525,6 +6480,7 @@ static void linux_sample(LinuxState& st, Sample& s) {
             }
         }
         // ---- frequency (ivpu_sysfs.c) ----
+        //   (7.2 moved the hw_* attributes and current_freq under device/freq/)
         //   npu_current_frequency_mhz / current_freq : MHz, reads 0 while idle
         //   npu_max_frequency_mhz / hw_max_freq      : MHz
         //   hw_min_freq, hw_efficient_freq           : MHz, informational
@@ -5536,15 +6492,15 @@ static void linux_sample(LinuxState& st, Sample& s) {
                 return false;
             };
             Opt f;
-            if (rd_any({"npu_current_frequency_mhz", "current_freq"}, f)) n.clock_cur_mhz = f;
+            if (rd_any({"npu_current_frequency_mhz", "freq/current_freq", "current_freq"}, f)) n.clock_cur_mhz = f;
             Opt fmax;
-            if (rd_any({"npu_max_frequency_mhz", "hw_max_freq"}, fmax) && fmax.v > 0) n.clock_max_mhz = fmax;
+            if (rd_any({"npu_max_frequency_mhz", "freq/hw_max_freq", "hw_max_freq"}, fmax) && fmax.v > 0) n.clock_max_mhz = fmax;
             Opt fmin, feff;
-            if (rd_any({"hw_min_freq"}, fmin) && fmin.v > 0) {
+            if (rd_any({"freq/hw_min_freq", "hw_min_freq"}, fmin) && fmin.v > 0) {
                 SubUnit su; su.owner = "NPU" + to_string(nidx);
                 su.name = "hw min frequency"; su.clock_mhz = fmin; n.subs.push_back(su);
             }
-            if (rd_any({"hw_efficient_freq"}, feff) && feff.v > 0) {
+            if (rd_any({"freq/hw_efficient_freq", "hw_efficient_freq"}, feff) && feff.v > 0) {
                 SubUnit su; su.owner = "NPU" + to_string(nidx);
                 su.name = "hw efficient frequency"; su.clock_mhz = feff; n.subs.push_back(su);
             }
@@ -5575,13 +6531,42 @@ static void linux_sample(LinuxState& st, Sample& s) {
             Opt fr;
             if (!n.clock_cur_mhz.has && rd_opt_ll(nd.hwmon + "/freq1_input", fr, 1e-6)) n.clock_cur_mhz = fr;
         }
-        if (nd.driver == "amdxdna" && !n.util_pct.has) {
-            SubUnit su;
-            su.owner = "NPU" + to_string(nidx);
-            su.name  = "utilization: amdxdna sensors ioctl only, not sysfs";
-            n.subs.push_back(su);
+        bool from_metrics = false;
+        Opt  npu_target_mhz;
+        if (nd.driver == "amdxdna") {
+            // The APU's SMU table carries the NPU's per-column activity, its
+            // power and its clock, readable without waking the NPU (the
+            // amdxdna sensor ioctl resumes it on every call).
+            if (apu.ok) {
+                // Beats the runtime-PM proxy, which only says "resumed".
+                if (apu.npu_util_pct.has && (!n.util_pct.has || used_rt)) {
+                    n.util_pct = apu.npu_util_pct; from_metrics = true; used_rt = false;
+                }
+                if (!n.power_w.has  && apu.ipu_w.has)        n.power_w  = apu.ipu_w;
+                // A time-filtered TARGET clock, not a measurement: it goes on
+                // the sub-unit line with that label, never in the row's
+                // "Clk Cur" column.
+                if (apu.ipu_clk_mhz.has && from_metrics && n.util_pct.v > 0)
+                    npu_target_mhz = apu.ipu_clk_mhz;
+            }
+            // gpu_metrics 3.0 exists on Ryzen AI 300 and later; SMU 15 parts
+            // publish the table but leave the NPU fields unfilled.
+            const char* why = apu.ok ? "not in this APU's gpu_metrics"
+                                     : "needs APU gpu_metrics 3.0 (Ryzen AI 300+)";
+            if (!n.util_pct.has) {
+                SubUnit su;
+                su.owner = "NPU" + to_string(nidx);
+                su.name  = string("utilization: ") + why;
+                n.subs.push_back(su);
+            }
+            if (!n.power_w.has) {
+                SubUnit su;
+                su.owner = "NPU" + to_string(nidx);
+                su.name  = string("power: ") + why;
+                n.subs.push_back(su);
+            }
         }
-        if (!n.power_w.has) {
+        if (!n.power_w.has && nd.driver != "amdxdna") {
             // Verified against drivers/accel/ivpu (v6.12..master): the driver
             // registers no hwmon and exposes no energy attribute, and RAPL has
             // no NPU domain - its enum is package/core/uncore/dram/psys only.
@@ -5593,11 +6578,14 @@ static void linux_sample(LinuxState& st, Sample& s) {
         }
         SubUnit su;
         su.owner = "NPU" + to_string(nidx);
-        su.name  = nd.node + (used_rt ? " (via runtime_active_time)"
-                            : nd.busy_path.empty() ? " (no busy counter; needs kernel 6.10+)"
+        su.name  = nd.node + (from_metrics ? (npu_target_mhz.has ? " (APU gpu_metrics; target clock)"
+                                                                 : " (APU gpu_metrics)")
+                            : used_rt ? " (via runtime_active_time)"
+                            : nd.driver == "amdxdna" ? string()
+                            : nd.busy_path.empty() ? " (no busy counter; needs kernel 6.11+)"
                             : " (npu_busy_time_us)");
         su.util_pct  = n.util_pct;
-        su.clock_mhz = n.clock_cur_mhz;
+        su.clock_mhz = npu_target_mhz.has ? npu_target_mhz : n.clock_cur_mhz;
         su.power_w   = n.power_w;
         n.subs.insert(n.subs.begin(), su);
 
@@ -6494,11 +7482,18 @@ static void win_sample(WinState& st, Sample& s) {
                     if (ng.claimed || ng.bus_id.empty()) continue;
                     if (lower_ascii(ng.bus_id) == lower_ascii(a.bus_id)) { match = &ng; break; }
                 }
-            if (!match)
-                for (auto& ng : st.nvml.gpus) {
-                    if (ng.claimed) continue;
-                    if ((ng.pci_dev_id >> 16) == a.device_id) { match = &ng; break; }
-                }
+            // Device-ID pairing only when it is unambiguous: exactly one DXGI
+            // adapter and exactly one unclaimed NVML device carry this ID.
+            // Two identical cards must never swap readings.
+            if (!match) {
+                int nAd = 0, nNv = 0;
+                NvGpu* cand = nullptr;
+                for (auto& b : st.adapters)
+                    if (b.vendor_id == 0x10DE && b.device_id == a.device_id) nAd++;
+                for (auto& ng : st.nvml.gpus)
+                    if (!ng.claimed && (ng.pci_dev_id >> 16) == a.device_id) { nNv++; cand = &ng; }
+                if (nAd == 1 && nNv == 1) match = cand;
+            }
             // One NVIDIA adapter and one NVML device can only be the same GPU,
             // so accept that pairing even if neither key lined up.  With more
             // than one of either, an unmatched adapter stays unmatched.
@@ -6695,7 +7690,7 @@ static void render_table(FILE* o, const Sample& s, bool show_subs, VersionsMode 
     } else {
         // Two lines, five slots:
         //
-        //   XPU-TOP 0.6.0        Linux - nvidia 580.95.05             CUDA 13.3
+        //   XPU-TOP 0.6.3        Linux - nvidia 580.95.05             CUDA 13.3
         //   5 devices / Ubuntu 24.04.3 LTS - kernel 6.14.0-32   Copyright 2026 ...
         //
         // Line 1 is what the tool is and what it is talking to: our version, the
@@ -7070,6 +8065,11 @@ static void print_help(FILE* o) {
 "  -w, --width COLS       table: force the frame width instead of following the\n"
 "                         terminal (min 95).  A redirected file or a pipe always\n"
 "                         gets 95 so saved output stays diffable.\n"
+"      --engines          Linux xe (Battlemage, Lunar/Panther Lake): open the\n"
+"                         per-engine counters.  Off by default: the xe PMU holds\n"
+"                         the GT awake (out of C6) while they are open, which\n"
+"                         raises the very power and temperature being measured,\n"
+"                         and wakes / keeps awake a runtime-suspended dGPU.\n"
 "  -L, --list             List detected devices once and exit\n"
 "  -h, --help             Show this help and exit\n"
 "  -V, --version          Show version and exit\n"
@@ -7077,7 +8077,7 @@ static void print_help(FILE* o) {
 "DRIVER / FIRMWARE VERSIONS  (shown in the table header, --no-versions hides it)\n"
 "  The header is two lines: what the tool is and what it is talking to, then\n"
 "  what it found and what it is running on.\n"
-"    XPU-TOP 0.6.0        Linux - nvidia 580.95.05                    CUDA 13.0\n"
+"    XPU-TOP 0.6.3        Linux - nvidia 580.95.05                    CUDA 13.0\n"
 "    3 devices / Ubuntu 24.04.3 LTS - kernel 6.14.0-32   Copyright 2026 Circulus Inc\n"
 "  The right-hand slot names the compute runtime that belongs to THIS machine's\n"
 "  GPU - CUDA on NVIDIA, ROCm on AMD, Level Zero on Intel - so only the one that\n"
@@ -7107,27 +8107,47 @@ static void print_help(FILE* o) {
 "          CPU microcode  HKLM CentralProcessor\\0 \"Update Revision\"\n"
 "\n"
 "AMD SUPPORT (Ryzen, Radeon, Ryzen AI)\n"
-"  Ryzen CPU    util /proc/stat; clock cpufreq (cpuinfo_avg_freq preferred, as\n"
-"               amd-pstate makes scaling_cur_freq report the nominal clock on an\n"
-"               idle core); temperature k10temp, preferring the Tdie label over\n"
-"               Tctl; power RAPL package-0 (the powercap control type is still\n"
-"               named intel-rapl on AMD) or the perf power/energy-pkg event.\n"
-"               AMD RAPL publishes no power limit, so the cap shows N/A.\n"
+"  Ryzen CPU    util /proc/stat; clock cpufreq (see IDLE CORE CLOCKS below);\n"
+"               temperature k10temp, preferring Tdie over Tctl (Zen 5 has only\n"
+"               Tctl), else the hottest core in the APU's gpu_metrics table\n"
+"               (upstream k10temp binds Strix Halo from 6.18); power RAPL\n"
+"               package-0 (the powercap control type is still named intel-rapl\n"
+"               on AMD) or the perf power/energy-pkg event.  The powercap \"core\"\n"
+"               zone on AMD is ONE core's energy - the driver reads the per-core\n"
+"               MSR on the package's lead CPU only - so it is labelled \"one core\n"
+"               only\" and never used as CPU power.  AMD RAPL has no power limit;\n"
+"               EPYC gets socket power and the cap from amd_hsmp_hwmon (6.16+,\n"
+"               no root), otherwise the cap is N/A.  Zen 6 client parts (7.4+)\n"
+"               get HSMP but no hwmon, so they stay on RAPL.  Zen 6 max clocks\n"
+"               the kernel hardcodes for every SKU (5025 / 3524 / 2399 MHz) are\n"
+"               shown as N/A rather than as the part's rating.\n"
 "  Zen 5 / 5c   CPUID leaf 0x80000026, EAX bit 30 then EBX[31:28] read with the\n"
 "               thread pinned to each core - the same source the kernel uses.\n"
 "               Linux exposes it only through root-only debugfs.  Dense Zen*c\n"
 "               cores are grouped under the E-core label.\n"
 "  Radeon       util gpu_busy_percent and mem_busy_percent; pcie_bw for link\n"
-"               throughput; memory mem_info_vram_* (mem_info_gtt_* on\n"
-"               an APU, where the VRAM figure is only a BIOS carveout); clock\n"
+"               throughput (a one-second window the driver measures inside the\n"
+"               read, shown as an upper bound); memory mem_info_vram_*; clock\n"
 "               hwmon freq1_input with the peak from pp_dpm_sclk; power hwmon\n"
-"               power1_average and power1_cap; temperature by hwmon temp*_label\n"
-"               (edge / junction / mem); fan1_input.  All world-readable - no\n"
-"               root needed.  A suspended card returns EPERM, reported as N/A.\n"
+"               power1_average (the only one RDNA4 has) or power1_input, and\n"
+"               power1_cap; temperature by hwmon temp*_label (edge / junction /\n"
+"               mem); fan1_input.  All world-readable - no root needed.  A\n"
+"               runtime-suspended card is reported as such and not read.\n"
+"  Radeon iGPU  An APU is recognised by its gpu_metrics format (2.x / 3.x),\n"
+"               not by VRAM size - a Strix Halo can have a 96 GiB carveout.\n"
+"               MI300A (1002:74a0) is an APU with the 1.x layout and is special-\n"
+"               cased.  Its hwmon power1 is the SOCKET (CPU + GPU + NPU, plus a\n"
+"               SmartShift dGPU where there is one), so it is\n"
+"               shown as a socket line and never as GPU power; the GPU row takes\n"
+"               the GFX-only figure from gpu_metrics 3.0 (Ryzen AI 300 and\n"
+"               later), or N/A.  Memory: the larger of GTT and the VRAM carveout\n"
+"               takes the row, the other is listed - the pools are never summed.\n"
 "  ROCm         the AMD counterpart to CUDA and Level Zero, read from a FILE and\n"
 "               never a dlopen: /opt/rocm/.info/version (rocm-core, mode 0644),\n"
-"               then $ROCM_PATH, then /opt/rocm-*/, then librocm-core.so.1.0.N\n"
-"               for distro-native packages that ship no .info directory.\n"
+"               then $ROCM_PATH, then the ROCm 10 per-release core-X.Y/ layout,\n"
+"               then /opt/rocm-*/, then librocm-core.so.1.0.N for\n"
+"               distro-native packages that ship no .info directory.  Versions\n"
+"               compare numerically, so 10.0 ranks above 7.2.\n"
 "               hipRuntimeGetVersion() is deliberately NOT used: every HIP entry\n"
 "               point runs HIP_INIT, which brings up the whole runtime, opens\n"
 "               /dev/kfd and every render node, and wakes a suspended dGPU.\n"
@@ -7149,14 +8169,27 @@ static void print_help(FILE* o) {
 "               width is available past 95 columns, so widening the window is\n"
 "               what reveals a long name.  Anything that still does not fit is\n"
 "               cut at the end and marked \"...\".\n"
-"  Ryzen AI NPU amdxdna appears under /sys/class/accel like Intel's NPU and\n"
-"               reports its name and firmware, but utilization is only available\n"
-"               through the sensors ioctl, which xpu-top does not yet implement.\n"
+"  Ryzen AI NPU amdxdna appears under /sys/class/accel like Intel's NPU.  It is\n"
+"               PCI vendor 1022 (not 1002), and one device ID covers several\n"
+"               dies that only the firmware can tell apart, so the name comes\n"
+"               from the driver's sysfs vbnv (\"NPU Strix Halo\" -> Strix Halo\n"
+"               NPU); without it, the family (Ryzen AI NPU (XDNA 2)).\n"
+"               Utilization (mean of the per-column activity), power and clock\n"
+"               come from the APU's gpu_metrics 3.0 table, which is world-\n"
+"               readable and does not wake the NPU - the amdxdna sensor ioctl\n"
+"               resumes it on every call and is not used.\n"
 "\n"
 "NVIDIA SUPPORT (GeForce, RTX PRO, datacenter, DGX Spark, Jetson)\n"
 "  Interface    NVML, resolved at run time with dlopen(\"libnvidia-ml.so.1\") or\n"
 "               LoadLibrary(\"nvml.dll\").  xpu-top never links against it, so the\n"
 "               same binary runs unchanged on a machine with no NVIDIA driver.\n"
+"               A GPU NVML returns no handle for (pre-Turing on driver 590+,\n"
+"               which needs the 580 legacy branch; a card hidden by permissions\n"
+"               or a container) is still listed, by name, with that reason.\n"
+"               MIG: whole-GPU utilization is not reported by NVML, and a line\n"
+"               says so.  NVML_MPS_DEVICE_ENUMERATION is cleared before NVML\n"
+"               starts, so MPS locality domains are never listed as GPUs; two\n"
+"               handles on one PCI address get N/A memory and utilization.\n"
 "               The unsuffixed libnvidia-ml.so is deliberately NOT tried: on a\n"
 "               CUDA-toolkit machine that name resolves to a stub.\n"
 "  Metrics      util GetUtilizationRates; memory GetMemoryInfo_v2; temperature\n"
@@ -7180,35 +8213,59 @@ static void print_help(FILE* o) {
 "               answer, not a bug.\n"
 "               Thor runs the open-RM driver on PCI and takes the NVML path like\n"
 "               a desktop card; Orin has no NVML and takes the sysfs path below.\n"
+"               On Thor, NVML reports clocks and power as unsupported, so they\n"
+"               come from GPC devfreq and the VDD_GPU rail instead.\n"
 "  Grace CPU    power is NOT available on GB10: NVIDIA has stated there is no\n"
 "               method to monitor CPU power and no plan to expose the rails, so\n"
 "               the field is N/A.  Server Grace (GH200/GB200) does have an ACPI\n"
 "               power meter, read from hwmon power1_average (microwatts, not an\n"
 "               energy counter), selected by power1_oem_info and summed across\n"
-"               sockets.  A meter labelled \"Module\" is rejected - on GH200 it\n"
-"               includes the GPU.\n"
+"               sockets.  \"Grace Power Socket N\" (socket total incl. DRAM) is\n"
+"               preferred; \"CPU Power Socket N\" (CPU rail only) is used only\n"
+"               without it - never both, as the rail is inside the total.  A\n"
+"               meter labelled \"Module\" is rejected - it includes the GPU.\n"
 "  Jetson Orin  has no NVML at all (NVIDIA: \"NVML is not supported on Jetson\"),\n"
 "               and its GPU is nvgpu on host1x, not a DRM driver - the DRM card\n"
 "               node is the Tegra display controller and is excluded.  Read from\n"
 "               sysfs instead: devfreq cur/max_freq in Hz, load in PER-MILLE\n"
 "               (the node is 10 x percentage), thermal zones in millidegrees,\n"
 "               and INA3221 rails, which expose no power attribute at all - the\n"
-"               watts are in<c>_input(mV) x curr<c>_input(mA).  An INA238 does\n"
-"               have power1_input, in microwatts.  A rail whose label names both\n"
-"               the CPU and the GPU (VDD_CPU_GPU_CV on Orin Nano/NX) is shown\n"
-"               but never claimed as either device's power.  A VIN / VDD_IN /\n"
-"               POM_5V_IN rail is the board total and replaces the sum.\n"
+"               watts are in<c>_input(mV) x curr<c>_input(mA) for channels 1-3\n"
+"               (in4-in7 are shunt voltages, not rails).  An INA238 does have\n"
+"               power1_input, in microwatts.  A rail that also feeds something\n"
+"               else - VDD_CPU_GPU_CV, VDD_GPU_SOC - is shown, labelled, and\n"
+"               never claimed as either device's power.  A VIN / VDD_IN /\n"
+"               POM_5V_IN rail is the board input; otherwise the line is the\n"
+"               sum of the monitored rails.  Rails are read on Tegra only.\n"
 "\n"
 "HYBRID CPUs (Alder Lake and newer)\n"
 "  P-cores, E-cores and the Low-Power E-core island are detected and reported\n"
 "  separately: a summary line per class in the table, a grouped core grid, and\n"
 "  dedicated p_/e_/lpe_ columns in CSV plus a core_classes array in JSON.\n"
-"  Linux  : /sys/devices/cpu_core/cpus and /sys/devices/cpu_atom/cpus (perf\n"
-"           hybrid PMU), or /sys/devices/system/cpu/types/*/cpumap.  Atom cores\n"
-"           with no level-3 cache are the off-ring LP-E island.\n"
+"  Linux  : /sys/devices/cpu_core, cpu_atom and cpu_lowpower (perf hybrid PMU;\n"
+"           cpu_lowpower, kernel 6.13+, holds Arrow Lake-H's Crestmont LP-E\n"
+"           island), or /sys/devices/system/cpu/types/*/cpumap.  Atom cores\n"
+"           with no level-3 cache are the off-ring LP-E island (Meteor Lake,\n"
+"           Lunar Lake, Panther Lake).  When the kernel predates the chip -\n"
+"           Panther Lake before 6.15, Wildcat Lake before 6.18, Nova Lake\n"
+"           before 7.0 - CPUID leaf 0x1A is read on each core instead.\n"
 "  Windows: GetLogicalProcessorInformationEx EfficiencyClass - highest class is\n"
 "           P, lowest is LP-E when three classes are reported.\n"
 "  A non-hybrid CPU reports no core classes and every p_/e_/lpe_ column is N/A.\n"
+"\n"
+"IDLE CORE CLOCKS (x86 Linux)\n"
+"  cpuinfo_avg_freq and scaling_cur_freq both end in arch_freq_get_on_cpu(),\n"
+"  which measures APERF/MPERF over the last scheduler tick.  A core idle for\n"
+"  more than 20 ms has no recent tick, and the kernel then returns the last\n"
+"  requested clock or the base clock - a number that was never measured.  A\n"
+"  core that was busy less than 2%% of the interval therefore shows N/A for its\n"
+"  clock and is left out of the averages; a sub-unit line counts them.  On a\n"
+"  fully idle machine the CPU clock is N/A, which is the honest answer.  This\n"
+"  narrows the problem rather than closing it: a core busy a few percent can\n"
+"  still have had no tick in the 20 ms before the read.\n"
+"  Package temperature: from Linux 7.4 coretemp reports \"no data\" when the\n"
+"  hardware marks the reading invalid; that is shown as N/A, not replaced by\n"
+"  another thermal zone.\n"
 "\n"
 "TABLE WIDTH\n"
 "  The frame is 95 columns by default and grows with the terminal, up to 155.\n"
@@ -7240,13 +8297,14 @@ static void print_help(FILE* o) {
 "  Every metric uses the same schema on both operating systems.  A value the\n"
 "  platform cannot provide is reported as N/A (null in JSON).\n"
 "\n"
-"                       Linux (Ubuntu 24.04)          Windows 10/11\n"
+"                       Linux (Ubuntu 24.04/26.04)    Windows 10/11\n"
 "  CPU util             /proc/stat                    PDH Processor Information\n"
 "  CPU core types       cpu_core / cpu_atom sysfs     EfficiencyClass (WinAPI)\n"
 "  CPU clock cur/max    cpufreq sysfs                 NtPowerInformation x PDH\n"
 "  CPU memory           /proc/meminfo                 GlobalMemoryStatusEx\n"
 "  CPU power            RAPL energy_uj (needs root)   Power Meter counter or N/A\n"
-"  CPU power cap        RAPL constraint_0 (no root)   N/A\n"
+"  CPU power cap        RAPL constraint_0 (no root);  N/A\n"
+"                       EPYC: amd_hsmp_hwmon\n"
 "  CPU temperature      hwmon coretemp / thermal zone PDH Thermal Zone (Kelvin)\n"
 "  GPU util             xe/i915 idle residency        PDH GPU Engine\n"
 "  GPU clock cur/max    xe/i915 freq sysfs            D3DKMT NODEPERFDATA\n"
@@ -7258,9 +8316,11 @@ static void print_help(FILE* o) {
 "                                                     shown as a sub-unit row)\n"
 "  GPU fan / mem clock  hwmon fan1_input              D3DKMT ADAPTERPERFDATA\n"
 "  NPU util             ivpu npu_busy_time_us, else   PDH GPU Engine (MCDM LUID)\n"
-"                       power/runtime_active_time\n"
+"                       power/runtime_active_time;\n"
+"                       amdxdna: APU gpu_metrics\n"
 "  NPU clock max        ivpu GET_PARAM CORE_CLOCK_RATE N/A\n"
-"  NPU power            ivpu hwmon if present         N/A\n"
+"  NPU power            AMD: APU gpu_metrics (Intel:  N/A\n"
+"                       no NPU energy counter)\n"
 "\n"
 "  NVIDIA GPUs are read through NVML on both operating systems, so util, memory,\n"
 "  clocks, temperature, watts and the power cap are all available on Linux AND\n"
@@ -7281,30 +8341,59 @@ static void print_help(FILE* o) {
 "  * Device names: an NVIDIA GPU is named by NVML and a Windows adapter by DXGI;\n"
 "    those are authoritative and no table overrides them.  For everything else\n"
 "    xpu-top carries about 2,200 compiled-in Intel, AMD and NVIDIA graphics\n"
-"    device IDs, generated from upstream pci.ids, so that untested hardware\n"
-"    still gets a real name.  Resolution order is: the installed\n"
-"    /usr/share/hwdata/pci.ids when it returns something model-specific, then\n"
-"    the built-in table, then a short curated list for the rows upstream still\n"
-"    records as a bare \"Intel Graphics\", then \"Vendor Graphics [8086:xxxx]\".\n"
-"    The built-in table matters because the shipped pci.ids is routinely a year\n"
-"    behind - a March 2025 copy has no entry at all for an Arc Pro B70, an\n"
-"    R9700, an RTX 5090, a GB10 or a Jetson Thor.\n"
+"    device IDs, generated from a current upstream pci.ids.  Resolution order:\n"
+"    the built-in table, then the installed /usr/share/hwdata/pci.ids when it\n"
+"    returns something model-specific, then \"Vendor Graphics [8086:xxxx]\".\n"
+"    The built-in table comes first because the installed copy is of arbitrary\n"
+"    vintage - a March 2025 copy has no entry at all for an Arc Pro B70, an\n"
+"    R9700, an RTX 5090, a GB10 or a Jetson Thor - and because it is normalised\n"
+"    (see below).  The installed file is still the fallback that covers silicon\n"
+"    newer than the snapshot compiled in here.\n"
+"  * Device name normalisation: pci.ids writes a marketing alias in brackets\n"
+"    after the codename, and taking only the bracket throws away the useful\n"
+"    half whenever the alias names no model:\n"
+"        Panther Lake [Arc B390]        ->  Arc B390\n"
+"        Panther Lake [Intel Graphics]  ->  Panther Lake Graphics\n"
+"        Wildcat Lake [Intel Graphics]  ->  Wildcat Lake Graphics\n"
+"    An alias with no digit in it names no part - \"Intel Graphics\" is shared by\n"
+"    nine generations of silicon - so the codename in front of it is kept.  The\n"
+"    boilerplate every vendor pads these strings with (\"Integrated Graphics\n"
+"    Controller\", a \"Core Ultra NNN Series Processors\" prefix, a trailing\n"
+"    \" GPU\") is dropped, which is how 8086:64a0 reads \"Arc Graphics 130V/140V\"\n"
+"    rather than a 60-character sentence.  Both the compiled table and the\n"
+"    runtime pci.ids parser apply the same rule, so they cannot disagree.\n"
+"  * NPU names: pci.ids names an NPU after the marketing series (\"Core Ultra\n"
+"    Processors (Series 3) NPU\") and never after the die.  The die name is in\n"
+"    the file, though - on the GPU rows of the same device-ID family - so it is\n"
+"    DERIVED rather than guessed, and only when every GPU sibling agrees:\n"
+"        8086:b03e  b0xx is unanimously Panther Lake  ->  Panther Lake NPU\n"
+"        8086:643e  64xx is unanimously Lunar Lake    ->  Lunar Lake NPU\n"
+"        8086:7d1d  7dxx spans Meteor Lake and Arrow Lake, so the marketing\n"
+"                   name stays  ->  Core Ultra 200H/200V NPU\n"
+"    A family that does not speak with one voice keeps what upstream says.\n"
 "    CPU names need no table: they come from /proc/cpuinfo or the registry.\n"
-"  * Linux per-engine GPU busy: i915 and xe each register a perf PMU that\n"
-"    counts busy nanoseconds per engine (rcs0, vcs0, vecs0, bcs0 ...) - the\n"
-"    same source intel_gpu_top uses.  xpu-top discovers the PMU and its events\n"
-"    at runtime and uses only those whose .unit is \"ns\", so an unfamiliar\n"
-"    counter is skipped rather than misread.  Needs CAP_PERFMON or\n"
+"  * Linux per-engine GPU busy: i915 and xe each register a perf PMU (rcs0,\n"
+"    vcs0, vecs0, bcs0, ccs0 ...) - the source intel_gpu_top and gputop use.\n"
+"    i915 counts busy nanoseconds (\"-busy\" events, .unit ns); xe counts\n"
+"    engine-active-ticks against engine-total-ticks, with the engine chosen by\n"
+"    the gt / engine_class / engine_instance fields its format/ directory\n"
+"    publishes, and busy = d(active) / d(total).  An i915 event in any unit\n"
+"    but ns is skipped rather than misread.  xe counters are OPT-IN (--engines):\n"
+"    an open xe engine event holds GT forcewake, keeping the GT out of C6 -\n"
+"    and its power and temperature up - while xpu-top runs.  With --engines\n"
+"    the GT and card figures become the busiest engine, since idle residency\n"
+"    is then meaningless.  Needs CAP_PERFMON or\n"
 "    kernel.perf_event_paranoid <= 0; without it the aggregate GT figure from\n"
 "    idle residency is still shown.  amdgpu has no engine PMU; its\n"
 "    gpu_busy_percent and mem_busy_percent cover the same ground.\n"
 "  * Linux VRAM: mainline exposes NO sysfs path for Intel VRAM, so xpu-top uses\n"
 "    DRM_IOCTL_XE_DEVICE_QUERY / DRM_IOCTL_I915_QUERY on the render node.  The\n"
-"    total needs no privileges; \"used\" is gated on CAP_PERFMON in both drivers,\n"
-"    so run as root to see it.  Integrated GPUs have no VRAM at all - their\n"
-"    memory is the system RAM already reported on the CPU row.\n"
-"  * Linux NPU power: NOT AVAILABLE, on either OS, by design of the hardware\n"
-"    interfaces.  The ivpu driver registers no hwmon and exposes no energy\n"
+"    total needs no privileges.  \"used\" is gated on CAP_PERFMON in i915 and\n"
+"    in xe up to kernel 6.17 (a zero is then \"not allowed\", shown as N/A);\n"
+"    xe fills it for everyone from 6.18.  Integrated GPUs have no VRAM at\n"
+"    all - their memory is the system RAM already reported on the CPU row.\n"
+"  * Linux Intel NPU power: NOT AVAILABLE, on either OS, by design of the\n"
+"    hardware interfaces.  The ivpu driver registers no hwmon and exposes no energy\n"
 "    attribute (verified against drivers/accel/ivpu, v6.12..master), and RAPL\n"
 "    has no NPU domain - its enum is package/core/uncore/dram/psys only.  The\n"
 "    package and psys domains do include NPU activity but cannot be decomposed,\n"
@@ -7319,7 +8408,9 @@ static void print_help(FILE* o) {
 "  * Linux power without root: the same RAPL counters are exposed on the perf\n"
 "    \"power\" PMU (energy-pkg, energy-gpu), which needs only CAP_PERFMON or\n"
 "    kernel.perf_event_paranoid <= 0.  xpu-top opens those automatically when\n"
-"    the sysfs counters are closed:\n"
+"    the sysfs counters are closed.  Grant it once, to this binary only:\n"
+"      sudo setcap cap_perfmon+ep \"$(command -v xpu-top)\"   # or install.sh --perfmon\n"
+"    (re-run after every reinstall; ignored on nosuid mounts), or system-wide:\n"
 "      sudo sysctl -w kernel.perf_event_paranoid=0\n"
 "  * Linux GPU power cap: taken from hwmon power1_max (card sustained PL1).  A\n"
 "    read of 0 means PL1 is disabled, not 0 W, so xpu-top falls back to\n"
@@ -7327,8 +8418,14 @@ static void print_help(FILE* o) {
 "    protection point - an unrelated quantity, often about twice PL1 - and is\n"
 "    reported as a sub-unit row rather than used as the cap.\n"
 "  * Linux temperature: the CPU package sensor comes from hwmon coretemp.  A\n"
-"    discrete GPU has its own hwmon sensor; an integrated GPU has none, so its\n"
-"    temperature is N/A by design rather than borrowing the CPU value.\n"
+"    discrete GPU has its own hwmon sensor, matched by label - Battlemage has\n"
+"    no temp1 at all: temp2 is \"pkg\" (the row value), temp3 \"vram\".  An\n"
+"    integrated Intel GPU has none, so its temperature is N/A by design rather\n"
+"    than borrowing the CPU value - or another card's: on a Panther Lake +\n"
+"    Arc machine both are \"xe\", and a hwmon is only ever read for the card\n"
+"    it belongs to.  Battlemage power: xe has no power*_input, so watts come\n"
+"    from energy1_input (card), or energy2_input (package) where that is the\n"
+"    only channel.\n"
 "  * Linux: NPU access may require membership in the 'render' group:\n"
 "      sudo usermod -aG render $USER   (re-login required)\n"
 "  * Linux: integrated GPUs have no dedicated VRAM, so GPU memory is N/A and\n"
@@ -7337,6 +8434,10 @@ static void print_help(FILE* o) {
 "    unless the program runs from an elevated command prompt.\n"
 "  * Windows: the NPU is a compute-only (MCDM) device.  It is identified by the\n"
 "    LUID that appears in GPU Engine counters but belongs to no DXGI adapter.\n"
+"  * Sleeping GPUs: a runtime-suspended card (device/power/runtime_status) is\n"
+"    shown as such and not read.  Opening an amdgpu node, any amdgpu sysfs\n"
+"    read up to 6.12 and any xe ioctl wakes it, so polling would keep a\n"
+"    hybrid laptop's dGPU awake and then report it as busy.\n"
 "  * Deltas need two readings, so a snapshot samples, waits one interval and\n"
 "    samples again before it prints.  -i shortens that wait.\n"
 "\n"
@@ -7420,6 +8521,7 @@ int main(int argc, char** argv) {
         else if (a == "-o" || a == "--output")     { if (!arg_needs_value(a,i,argc,"path")) return 2; cfg.outfile = argv[++i]; }
         else if (a == "--no-header")               { cfg.csv_header = false; }
         else if (a == "--no-subunits")             { cfg.show_subs  = false; }
+        else if (a == "--engines")                 { g_xe_engines   = true; }
         else if (a == "--no-versions")             { cfg.versions = VersionsMode::Off; }
         else if (a == "-d" || a == "--versions")   { cfg.versions = VersionsMode::Full; }
         else if (a == "--pretty")                  { cfg.pretty     = true;  }

@@ -1,11 +1,12 @@
 <div align="center">
 
-![XPU-TOP](images/hero.png)
+![XPU-TOP](docs/images/hero.png)
 
 # XPU-TOP
 
 **One table for every accelerator in the machine — Intel, AMD and NVIDIA; CPU, iGPU, dGPU and NPU; x86 and ARM; Linux and Windows.**
 
+[![Release](https://img.shields.io/badge/release-v0.6.3-6EE7B7.svg)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%2010%2F11-lightgrey.svg)]()
 [![Vendors](https://img.shields.io/badge/vendors-Intel%20%7C%20AMD%20%7C%20NVIDIA-orange.svg)]()
@@ -21,61 +22,95 @@
 
 ## Why
 
-OpenVINO can run one model across **CPU, GPU and NPU** — `AUTO`, `HETERO` and `MULTI` will
-happily spread a single inference graph over all three. That flexibility is the whole point
-of the Intel platform.
+A robot is standing in front of a person. It has to see them, understand what they said,
+decide, and answer.
 
-Watching it work was another story:
+Inside that machine, right now: a vision model is running continuously on the **NPU**. A
+language model is generating a reply on the **GPU**. Motion control is holding a real-time
+loop on the **CPU**. All three draw from one power envelope, dump heat into one chassis, and
+race one clock — the ~300 ms before a human being decides the robot is slow.
 
-![Tool fragmentation](images/tool-fragmentation.png)
+That is the engineering problem in Physical AI. Not model accuracy. **Scheduling.** Which
+engine runs what, at what precision, right now, under this thermal budget.
+
+And you cannot schedule what you cannot see.
+
+### The silicon is heterogeneous on purpose
+
+![What we run on](docs/images/silicon-fleet.png)
+
+Cloud AI converged on one vendor because it optimizes throughput per dollar in a rack with
+effectively unlimited power. Physical AI optimizes **latency per watt inside a moving
+object** — and that produced genuinely different silicon. The NPU exists *because* the CPU
+and the GPU are the wrong answer for always-on perception. Unified memory on Jetson Thor and
+Ryzen AI Max exists *because* copying a frame across PCIe is a luxury a robot doesn't have.
+
+So heterogeneity here is not a phase on the way to a winner. It is a permanent property of
+the domain — and so is the tooling gap around it.
+
+### Five tools, five unit conventions, no shared clock
+
+![Tool fragmentation](docs/images/tool-fragmentation.png)
 
 - `top` / `htop` — CPU only, and blind to P-core vs E-core scheduling
 - `intel_gpu_top` — GPU engines only, Linux only
 - `xpu-smi` — built for data-centre GPUs; on client Arc, `GPU-Util`, `Temp` and `Fan`
   come back `N/A` and process enumeration returns `ZE_RESULT_ERROR_UNSUPPORTED_FEATURE`
+- `nvidia-smi` — excellent, and only for NVIDIA
+- `rocm-smi` — excellent, and only for AMD
 - NPU — no official CLI at all; community scripts read one sysfs counter
 - Windows Task Manager — shows everything, exports nothing, and has no CLI
 
-So: three terminals, a GUI, no shared units, no shared schema, and no way to log a run.
+Five tools, five unit conventions, no shared schema, and no shared clock. Which leaves the
+only question that matters unanswerable: **when the robot got slow, which engine was the
+bottleneck?**
 
-The same problem shows up the moment a machine is not all one vendor. A workstation with a
-Ryzen, a Radeon and an RTX card needs three tools. A DGX Spark needs a fourth. And when a
-robot has an Intel NPU doing perception and an NVIDIA GPU doing language models, there is
-no single place to watch both.
+You cannot answer that by alt-tabbing between terminals. A thermal event is 200 milliseconds
+wide. If your CPU sample and your GPU sample are not from the same instant, you are not
+looking at a system — you are looking at two unrelated graphs and guessing.
 
-**XPU-TOP is one binary that reports every engine with one schema, on both operating
-systems.** No `intel_gpu_top`, no `xpu-smi`, no `nvidia-smi`, no Level Zero runtime, no
-ROCm, no CUDA toolkit — it reads the interfaces the kernel and the OS already ship, and
-loads NVML at run time only if it happens to be there.
+**XPU-TOP is one binary that reports every engine with one schema, one set of units and one
+timestamp, on both operating systems.** No `intel_gpu_top`, no `xpu-smi`, no `nvidia-smi`, no
+Level Zero runtime, no ROCm, no CUDA toolkit — it reads the interfaces the kernel and the OS
+already ship, and loads NVML at run time only if it happens to be there.
 
 ---
 
 ## Quick start
 
+**Install, then run `xpu-top` from anywhere** — the installer builds on your machine (installing
+`g++` through apt / dnf / zypper / pacman / apk if it is missing) and puts the binary on `PATH`:
+
 ```bash
-git clone https://github.com/circuluspibo/xpu-top.git
-cd xpu-top && ./build.sh          # -> ./xpu-top
-sudo ./xpu-top                    # one snapshot; sudo unlocks RAPL watts
-sudo ./xpu-top -l                 # live view, refreshed every second
+curl -fsSL https://raw.githubusercontent.com/circuluspibo/xpu-top/main/install.sh | bash
+xpu-top                           # one snapshot
+sudo xpu-top -l                   # live view; sudo unlocks RAPL watts
 ```
 
-**Windows** — from an *x64 Native Tools Command Prompt*, or with MinGW-w64 on `PATH`:
+From a clone: `./install.sh` (per-user `~/.local/bin`, or `/usr/local/bin` as root).
+Options: `--system`, `--user`, `--prefix DIR`, `--perfmon` (grant `CAP_PERFMON` so perf-based
+watts and the Intel engine view work without sudo), `--uninstall`.
 
-```bat
-build.bat                         :: -> xpu-top.exe
+**Windows** — no admin rights needed; builds with Visual Studio Build Tools or MinGW-w64 and adds
+`%LOCALAPPDATA%\Programs\xpu-top` to the user `PATH`:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/circuluspibo/xpu-top/main/install.ps1)))
 ```
 
-No package manager, no submodules, no SDK. One `.cpp` file, C++17, ~3,300 lines.
+or `install.bat` from a clone.  To just build in place: `./build.sh` / `build.bat`.
+
+No package manager, no submodules, no SDK. One `.cpp` file, C++17, ~8,300 lines.
 
 ---
 
 ## What it looks like
 
-![Terminal output](images/terminal.png)
+![Terminal output](docs/images/terminal.png)
 
 ```
 +---------------------------------------------------------------------------------------------+
-| XPU-TOP 0.6.0             Linux - xe 1.1.0                                Level Zero 1.28.6 |
+| XPU-TOP 0.6.3             Linux - xe 1.1.0                                Level Zero 1.28.6 |
 | 5 devices / Ubuntu 25.10 - kernel 6.17.0-41-generic             Copyright 2026 Circulus Inc |
 |---------------------------------------------+-----------------------+-----------------------|
 | Idx  Name                               Type|Clk Cur /  Clk Max MHz |Mem Use /  Mem Tot MiB |
@@ -100,8 +135,8 @@ No package manager, no submodules, no SDK. One `.cpp` file, C++17, ~3,300 lines.
 +---------------------------------------------+-----------------------+-----------------------+
 ```
 
-Full sample: [`docs/sample-output.txt`](sample-output.txt) ·
-with `-d`: [`docs/sample-output-detail.txt`](sample-output-detail.txt)
+Full sample: [`docs/sample-output.txt`](docs/sample-output.txt) ·
+with `-d`: [`docs/sample-output-detail.txt`](docs/sample-output-detail.txt)
 
 ---
 
@@ -110,10 +145,10 @@ with `-d`: [`docs/sample-output-detail.txt`](sample-output-detail.txt)
 | | Intel | AMD | NVIDIA |
 |---|---|---|---|
 | **CPU** | Core / Core Ultra / Xeon — P / E / LP-E core breakdown | Ryzen / Ryzen AI / EPYC — Zen / Zen\*c dense core breakdown | Grace (aarch64), incl. the Grace half of GB10 / GH200 |
-| **Integrated graphics** | `i915`, `xe` — through Panther Lake (Core Ultra series 3) | `amdgpu` (Radeon 6xxM–8xxM, 890M) | GB10 (DGX Spark), Jetson Thor, Jetson Orin |
+| **Integrated graphics** | `i915`, `xe` — through Panther Lake (Arc B370/B390) and Wildcat Lake | `amdgpu` (Radeon 6xxM–8xxM, 890M) | GB10 (DGX Spark), Jetson Thor, Jetson Orin |
 | **Discrete GPU** | Arc, Arc Pro, Battlemage (`xe`) | Radeon RX 7000 / 9000, Radeon PRO, **Radeon AI PRO R9700** | GeForce RTX (incl. 50-series), RTX PRO Blackwell, datacenter A / H / B-series |
-| **NPU** | AI Boost (`intel_vpu`) — full utilization | Ryzen AI XDNA (`amdxdna`) — identity and firmware; utilization pending | — (the GPU is the accelerator) |
-| **Compute runtime** | Level Zero (loader / GPU / NPU sonames) | ROCm release, from `/opt/rocm/.info/version` | CUDA driver version, from NVML |
+| **NPU** | AI Boost (`intel_vpu`) — full utilization, Meteor Lake through Nova Lake | Ryzen AI XDNA (`amdxdna`) — named by die from the driver (Strix, Strix Halo, Krackan, Gorgon Point); utilization, clock and power on Ryzen AI 300 and later | — (the GPU is the accelerator) |
+| **Compute runtime** | Level Zero (loader / GPU / NPU sonames) | ROCm release (7.x and 10.x), from `/opt/rocm/.info/version` or `core-X.Y/` | CUDA driver version, from NVML |
 
 The header names only the runtime that belongs to *this* machine's GPU — `CUDA 13.0` on
 NVIDIA, `ROCm 6.4.1` on AMD, `Level Zero 1.28.6` on Intel. A vendor's own runtime reading
@@ -149,27 +184,55 @@ a Windows adapter by DXGI — authoritative, never overridden. For everything el
 carries ~2,200 compiled-in Intel, AMD and NVIDIA graphics device IDs, resolved in this
 order:
 
-1. The installed `/usr/share/hwdata/pci.ids`, when it returns something model-specific
-2. **Built-in table** — generated from upstream `pci.ids`, covering consumer and
+1. **Built-in table** — generated from a current upstream `pci.ids`, covering consumer and
    professional parts back to Haswell / GCN / Fermi: Arc, Iris Xe, UHD, Radeon RX, Radeon
    PRO, Instinct, GeForce, RTX PRO, Tesla — and the newest silicon besides
-3. **Curated** — the handful of rows upstream still records as a bare "Intel Graphics"
-4. `Intel Graphics [8086:xxxx]` as a last resort — please open an issue with the ID
+2. The installed `/usr/share/hwdata/pci.ids`, when it returns something model-specific —
+   the fallback that covers silicon newer than our snapshot
+3. `Intel Graphics [8086:xxxx]` as a last resort — please open an issue with the ID
 
-The built-in table matters because the shipped `pci.ids` is routinely a year behind: a
-March 2025 copy has no entry at all for an Arc Pro B70, a Radeon AI PRO R9700, an RTX 5090,
-a GB10 or a Jetson Thor.
+The built-in table comes first because the installed copy is of arbitrary vintage — a March
+2025 copy has no entry at all for an Arc Pro B70, a Radeon AI PRO R9700, an RTX 5090, a GB10
+or a Jetson Thor — and because it is normalised.
+
+**Normalisation matters more than it sounds.** `pci.ids` writes a marketing alias in brackets
+after the codename, and taking only the bracket throws away the useful half whenever the
+alias names no model:
+
+```
+Panther Lake [Arc B390]        ->  Arc B390                 the alias names the part
+Panther Lake [Intel Graphics]  ->  Panther Lake Graphics    the codename does
+Wildcat Lake [Intel Graphics]  ->  Wildcat Lake Graphics
+```
+
+An alias with no digit in it names no part — `Intel Graphics` is shared by nine generations
+of silicon. The boilerplate the strings are padded with (`Integrated Graphics Controller`, a
+`Core Ultra NNN Series Processors` prefix, a trailing ` GPU`) is dropped too, which is how
+`8086:64a0` reads `Arc Graphics 130V/140V` rather than a 60-character sentence. Both the
+compiled table and the runtime `pci.ids` parser apply the same rule, so they cannot disagree.
+
+**NPUs get their die name the same way — derived, never guessed.** `pci.ids` names an NPU
+after the marketing series and never after the die. But the die name *is* in the file, on the
+GPU rows of the same device-ID family, so it is taken from there — and only when every GPU
+sibling agrees:
+
+```
+8086:b03e   b0xx is unanimously Panther Lake  ->  Panther Lake NPU
+8086:643e   64xx is unanimously Lunar Lake    ->  Lunar Lake NPU
+8086:7d1d   7dxx spans Meteor Lake and Arrow Lake, so the marketing name stays
+                                              ->  Core Ultra 200H/200V NPU
+```
 
 CPU names need no table — they come from `/proc/cpuinfo` on Linux and the registry on
 Windows, so every Core, Core Ultra, Xeon, Ryzen, Threadripper and EPYC reports correctly.
 
 ### AMD example
 
-![AMD output](images/terminal-amd.png)
+![AMD output](docs/images/terminal-amd.png)
 
 ```
 +---------------------------------------------------------------------------------------------+
-| XPU-TOP 0.6.0             Linux - amdgpu 3.61.0                                  ROCm 6.4.1 |
+| XPU-TOP 0.6.3             Linux - amdgpu 3.61.0                                  ROCm 6.4.1 |
 | 4 devices / Ubuntu 25.10 - kernel 6.17.0-41-generic             Copyright 2026 Circulus Inc |
 |---------------------------------------------+-----------------------+-----------------------|
 | Idx  Name                               Type|Clk Cur /  Clk Max MHz |Mem Use /  Mem Tot MiB |
@@ -186,12 +249,12 @@ Windows, so every Core, Core Ultra, Xeon, Ryzen, Threadripper and EPYC reports c
 |   1  AMD Radeon 890M                    GPU |    800 /     2900 MHz |    612 /    15756 MiB |
 |       48C             8.4W /          N/A   | [#------------------] |   4%  amdgpu          |
 +---------------------------------------------+-----------------------+-----------------------+
-|   0  AMD Ryzen AI NPU (XDNA2)           NPU |    N/A /      N/A MHz |    N/A /      N/A MiB |
-|       N/A              N/A /          N/A   | [        N/A        ] |  N/A  amdxdna         |
+|   0  AMD Strix NPU                      NPU |    N/A /      N/A MHz |    N/A /      N/A MiB |
+|       N/A             1.8W /          N/A   | [#####--------------] |  25%  amdxdna         |
 +---------------------------------------------+-----------------------+-----------------------+
 ```
 
-Full sample: [`docs/sample-output-amd.txt`](sample-output-amd.txt)
+Full sample: [`docs/sample-output-amd.txt`](docs/sample-output-amd.txt)
 
 On AMD the `amdgpu` driver is unusually generous: `gpu_busy_percent`, VRAM, clocks, power,
 power cap, per-sensor temperatures and fan RPM are **all world-readable** — no root needed
@@ -203,9 +266,26 @@ Four AMD-specific notes:
   XPU-TOP reads `CPUID` leaf `0x80000026` directly with the thread pinned to each core —
   the same source the kernel itself uses. Dense `Zen*c` cores are grouped under the E-core
   label; they are the same ISA as Zen 5, just lower-clocked with less L3.
-* **Idle clock accuracy.** `amd-pstate` implements no `.get`, so `scaling_cur_freq` silently
-  reports the nominal TSC clock on an idle core. XPU-TOP prefers `cpuinfo_avg_freq`, which
-  returns an error rather than a wrong-but-plausible number.
+* **Idle clock accuracy.** On x86, `cpuinfo_avg_freq` and `scaling_cur_freq` both end in
+  the same kernel function, which measures `APERF/MPERF` over the *last scheduler tick*. A
+  core that has slept for more than 20 ms has no recent tick, and the kernel quietly returns
+  the last requested clock or the base clock instead — a number nobody measured. XPU-TOP
+  shows `N/A` for a core that was idle for the interval and leaves it out of the averages.
+  (This applies to Intel too; it is noted here because `amd-pstate-epp` documents the value
+  as "stale" in so many words.)
+* **An APU's power is the socket's.** On a Ryzen APU, `amdgpu`'s hwmon `power1` is the whole
+  socket — CPU, GPU and NPU together. Showing it on the GPU row would put ~28 W on a GPU
+  drawing 9. XPU-TOP shows it as a *socket* line and takes the GFX-only figure from the
+  SMU's `gpu_metrics` table (Ryzen AI 300 and later), or `N/A`. An APU is recognised by the
+  `gpu_metrics` format rather than VRAM size — a Strix Halo with a 96 GiB carveout is still
+  an iGPU. The same table feeds the **XDNA NPU**: per-column activity, NPU power and clock,
+  readable without waking the NPU. The NPU's die name comes from the driver's `vbnv`
+  (`NPU Strix Halo`), because one PCI ID covers Strix, Strix Halo, Krackan and Gorgon Point
+  and only the firmware can tell them apart.
+* **EPYC gets a power cap.** AMD RAPL has no power-limit register. On kernel 6.16+ the
+  `amd_hsmp_hwmon` driver publishes per-socket power and the socket power limit, readable
+  without root, and XPU-TOP uses it. The AMD powercap `core` zone, by contrast, is the energy
+  of *one* core, and is labelled that way.
 * **CPU names are trimmed to one line.** `/proc/cpuinfo` gives AMD parts two suffixes Intel
   does not — `AMD Ryzen 7 7840U w/ Radeon 780M Graphics` names the integrated GPU, and
   `AMD Ryzen 9 9950X 16-Core Processor` the core count. Both are already on screen (the iGPU
@@ -232,8 +312,9 @@ Four AMD-specific notes:
   `HIP_INIT`, which runs the full runtime bring-up: it opens `/dev/kfd` and every render
   node, needs the `render` group, spawns worker threads, and **wakes a suspended dGPU**.
   A monitor asking for a version string must not do any of that. So XPU-TOP reads
-  `/opt/rocm/.info/version` instead (plus `$ROCM_PATH`, `/opt/rocm-*/`, and the
-  `librocm-core.so.1.0.N` soname for distro-native packages that ship no `.info` directory).
+  `/opt/rocm/.info/version` instead (plus `$ROCM_PATH`, the ROCm 10 `core-X.Y/` layout,
+  `/opt/rocm-*/`, and the `librocm-core.so.1.0.N` soname for distro-native packages that ship
+  no `.info` directory). Versions are compared numerically, so `10.0` outranks `7.2`.
   This is the one place where the NVIDIA and AMD paths differ on purpose:
   `nvmlSystemGetCudaDriverVersion` touches no GPU at all, so NVIDIA *may* be `dlopen`ed.
 
@@ -245,7 +326,7 @@ both. (Layout is real; the readings below are illustrative.)
 
 ```
 +---------------------------------------------------------------------------------------------+
-| XPU-TOP 0.6.0             Linux - nvidia 580.95.05                                CUDA 13.0 |
+| XPU-TOP 0.6.3             Linux - nvidia 580.95.05                                CUDA 13.0 |
 | 3 devices / Ubuntu 24.04.3 LTS - kernel 6.14.0-32-generic       Copyright 2026 Circulus Inc |
 |---------------------------------------------+-----------------------+-----------------------|
 | Idx  Name                               Type|Clk Cur /  Clk Max MHz |Mem Use /  Mem Tot MiB |
@@ -274,7 +355,7 @@ On a DGX Spark the memory row is the system pool, shared with the CPU:
 | GPU0     unified memory: shared with the CPU                                                |
 ```
 
-Full sample: [`docs/sample-output-nvidia.txt`](sample-output-nvidia.txt)
+Full sample: [`docs/sample-output-nvidia.txt`](docs/sample-output-nvidia.txt)
 
 `Mem Tot` is the unified 128 GB pool, not a framebuffer — GB10 has none, which is exactly
 why `nvidia-smi` prints `Memory-Usage: Not Supported` there. The GPU and the CPU share that
@@ -289,7 +370,7 @@ the rails.
 
 ## What you can monitor
 
-![What you can monitor](images/capabilities.png)
+![What you can monitor](docs/images/capabilities.png)
 
 | | CPU | Integrated graphics | Discrete GPU | NVIDIA GPU | NPU |
 |---|:--:|:--:|:--:|:--:|:--:|
@@ -317,7 +398,7 @@ number you can't.
 
 ## Logging a run
 
-![CSV and JSON output](images/output-formats.png)
+![CSV and JSON output](docs/images/output-formats.png)
 
 A live table is for you. A benchmark needs a file.
 
@@ -341,18 +422,30 @@ Samples: [`docs/sample.csv`](docs/sample.csv) · [`docs/sample.json`](docs/sampl
 
 ### Hybrid CPU awareness
 
-![Hybrid cores](images/hybrid-cores.png)
+![Hybrid cores](docs/images/hybrid-cores.png)
 
 P-cores, E-cores and the low-power E-core island are read from the kernel, never guessed:
-`/sys/devices/cpu_core/cpus` and `cpu_atom/cpus` on Linux, `EfficiencyClass` on Windows.
-Atom cores with no L3 cache are the off-ring LP-E island on Meteor / Arrow / Lunar Lake.
+`/sys/devices/cpu_core`, `cpu_atom` and `cpu_lowpower` on Linux, `EfficiencyClass` on Windows.
+Atom cores with no L3 cache are the off-ring LP-E island on Meteor Lake, Lunar Lake and Panther
+Lake; Arrow Lake-H's Crestmont LP-E island has its own `cpu_lowpower` group (kernel 6.13+).
+When the kernel is older than the chip — Panther Lake before 6.15, Wildcat Lake before 6.18,
+Nova Lake before 7.0 — the perf groups do not exist yet, and XPU-TOP reads `CPUID` leaf `0x1A`
+on each core instead.
 
 ### Per-engine GPU breakdown
 
-On Intel, `i915` and `xe` each register a perf PMU that counts busy nanoseconds per engine —
-the same source `intel_gpu_top` reads. XPU-TOP discovers the PMU and its events at runtime
-and uses only counters whose `.unit` is `ns`, so an unfamiliar event is skipped rather than
-misread:
+On Intel, `i915` and `xe` each register a perf PMU with per-engine counters — the same
+source `intel_gpu_top` and `gputop` read. They count differently: `i915` publishes busy
+nanoseconds (`rcs0-busy`, unit `ns`); `xe` — Battlemage, Lunar Lake, Panther Lake — publishes
+`engine-active-ticks` against `engine-total-ticks`, one event per engine selected through the
+PMU's `format/` fields. XPU-TOP handles both, and still skips an `i915` event in any unit but
+`ns` rather than misread it.
+
+On `xe` the engine view is **opt-in, `--engines`**. An open `xe` engine event holds GT
+forcewake (and a runtime-PM reference), so the GT cannot enter C6 while it is being watched —
+which raises the very power and temperature being measured, and keeps a laptop dGPU awake.
+A monitor should not change what it monitors by default. With `--engines`, idle residency is
+meaningless, so XPU-TOP reports the busiest engine as the GT's utilization instead:
 
 ```
 | GPU0     engine rcs0                                           74.1         N/A         N/A |
@@ -411,6 +504,7 @@ XPU-TOP [OPTIONS]
   -o, --output FILE    Write to FILE (append) instead of stdout
       --no-header      CSV: suppress the header line
       --no-subunits    table: hide the per-core grid and sub-unit table
+      --engines        Linux xe: per-engine counters (keeps the GT awake; opt-in)
   -d, --versions       table: add the driver / firmware / Level Zero detail block
       --no-versions    table: reduce the header to a single line
       --pretty         json: pretty-print instead of one object per line
@@ -433,36 +527,37 @@ Not needed to use the tool — this is for anyone who wants to verify the number
 approach. Everything is read from interfaces the OS already ships: no vendor SDK, no
 `intel_gpu_top`, no `xpu-smi`, no Level Zero runtime.
 
-![Data sources](images/architecture.png)
+![Data sources](docs/images/architecture.png)
 
 | Metric | Linux | Windows 10 / 11 |
 |---|---|---|
 | CPU util | `/proc/stat` | PDH `\Processor Information\% Processor Utility` |
-| CPU clock cur / max | `cpufreq/scaling_cur_freq`, `cpuinfo_max_freq` | `CallNtPowerInformation` × `% Processor Performance` |
-| CPU core type | `cpu_core` / `cpu_atom` sysfs; no L3 ⇒ LP-E | `GetLogicalProcessorInformationEx` → `EfficiencyClass` |
+| CPU clock cur / max | `cpufreq/cpuinfo_avg_freq` / `scaling_cur_freq` (N/A on a core idle for the interval), `cpuinfo_max_freq` | `CallNtPowerInformation` × `% Processor Performance` |
+| CPU core type | `cpu_core` / `cpu_atom` / `cpu_lowpower` sysfs, else `CPUID` `0x1A`; no L3 ⇒ LP-E | `GetLogicalProcessorInformationEx` → `EfficiencyClass` |
 | CPU power | RAPL `energy_uj` (**root**), else the perf `power/energy-pkg/` PMU | N/A |
-| CPU power cap | RAPL `constraint_0_power_limit_uw` (no root) | N/A |
+| CPU power cap | RAPL `constraint_0_power_limit_uw` (no root); EPYC: `amd_hsmp_hwmon` `power1_cap` | N/A |
 | CPU temp | hwmon `coretemp` / thermal zone | PDH `\Thermal Zone Information\Temperature` (Kelvin) |
 | GPU util | `xe` gtidle / `i915` rc6 residency delta | PDH `\GPU Engine` grouped by LUID |
 | GPU clock | `freq0/act_freq` (xe), `rps_act_freq_mhz` (i915) | D3DKMT `KMTQAITYPE_NODEPERFDATA` |
 | GPU memory total | `DRM_IOCTL_XE_DEVICE_QUERY` / `DRM_IOCTL_I915_QUERY` on the render node | `\GPU Adapter Memory` + DXGI totals |
 | GPU memory used | same ioctl — **needs `CAP_PERFMON`** | `\GPU Adapter Memory` |
-| GPU temp / fan | card `hwmon` | D3DKMT `KMTQAITYPE_ADAPTERPERFDATA` |
-| GPU power | dGPU: card `hwmon`. iGPU: RAPL `uncore` (PP1), else perf `power/energy-gpu/` | **no public API** — Windows exposes % of TDP only |
+| GPU temp / fan | card `hwmon`, matched by label (`pkg`, `vram`); `fan1`–`fan3` | D3DKMT `KMTQAITYPE_ADAPTERPERFDATA` |
+| GPU power | dGPU: card `hwmon` (`xe`: `energy1_input`, else `energy2_input`). iGPU: RAPL `uncore` (PP1), else perf `power/energy-gpu/` | **no public API** — Windows exposes % of TDP only |
 | GPU power cap | dGPU: `hwmon` `power1_max` (`0` = *disabled*, not 0 W). iGPU: `uncore` `constraint_0_power_limit_uw` | N/A |
 | NPU util | `npu_busy_time_us` (µs); falls back to `power/runtime_active_time` (ms) | `\GPU Engine` LUID owned by no DXGI adapter (MCDM) |
 | NPU clock cur / max | ivpu `npu_current_frequency_mhz` / `hw_max_freq`, plus `hw_min_freq` and `hw_efficient_freq` | N/A |
 | NPU memory used | ivpu `npu_memory_utilization` (bytes resident) | `\GPU Adapter Memory` by LUID |
-| NPU power | **impossible** — see below | **impossible** |
+| NPU power | Intel: **impossible** — see below. AMD: `gpu_metrics` `average_ipu_power` | **impossible** |
 | Driver / firmware | `DRM_IOCTL_VERSION`, `/sys/module/intel_vpu/version`, debugfs `guc_info` | D3DKMT `UMD_DRIVER_VERSION`, device class registry |
 | Level Zero | `libze_loader` / `libze_intel_gpu` / `libze_intel_npu` sonames | `ze_loader.dll` VERSIONINFO |
-| **GPU per-engine busy** | `i915` / `xe` perf PMU (`rcs0-busy`, `vcs0-busy`, …), unit-gated to `ns` | PDH `\GPU Engine` by `engtype` |
+| **GPU per-engine busy** | `i915` perf PMU (`rcs0-busy`, …, unit `ns`); `xe` `engine-active-ticks` / `engine-total-ticks` | PDH `\GPU Engine` by `engtype` |
 | **AMD GPU util** | `amdgpu` `gpu_busy_percent`, `mem_busy_percent`, `pcie_bw` | PDH `\GPU Engine` (vendor-neutral) |
-| **AMD GPU memory** | `mem_info_vram_*`; `mem_info_gtt_*` on an APU | `\GPU Adapter Memory` + DXGI |
+| **AMD GPU memory** | `mem_info_vram_*`; on an APU the larger of GTT and the carveout, the other listed | `\GPU Adapter Memory` + DXGI |
 | **AMD GPU clock** | hwmon `freq1_input`, peak from `pp_dpm_sclk` | D3DKMT `NODEPERFDATA` |
-| **AMD GPU power / cap** | hwmon `power1_average` / `power1_cap` | N/A |
+| **AMD GPU power / cap** | dGPU: hwmon `power1_average` / `power1_cap`. APU: `gpu_metrics` GFX power; `power1` is the socket | N/A |
 | **AMD GPU temp / fan** | hwmon `temp*_label` (edge / junction / mem), `fan1_input` | D3DKMT `ADAPTERPERFDATA` |
-| **AMD CPU temp** | `k10temp`, preferring `Tdie` over `Tctl` | PDH Thermal Zone |
+| **AMD CPU temp** | `k10temp`, preferring `Tdie` over `Tctl`; else APU `gpu_metrics` core temps | PDH Thermal Zone |
+| **AMD NPU** | `gpu_metrics` 3.0 per-column activity, IPU power and clock; name from `vbnv` | N/A |
 | **AMD core type** | `CPUID` `0x80000026` EBX[31:28], pinned per core | `EfficiencyClass`, else the same `CPUID` |
 
 GPU utilization on Linux is `100 − Δidle_ms / Δwall_ms × 100` — the same arithmetic
@@ -545,10 +640,21 @@ engines, RAPL power domains, NPU nodes, NVIDIA fan and memory clock, Jetson powe
 * **`xe 1.1.0` is not a build number.** It is the DRM uAPI version, constant per driver;
   in-tree Linux drivers have no vendor version string.
 
-* **VRAM *used* needs `CAP_PERFMON`.** Mainline has no sysfs path for Intel VRAM at all, so
-  XPU-TOP queries the driver directly. The *total* works unprivileged; both `xe` and `i915`
-  gate the *used* figure on `CAP_PERFMON`, so run as root to see it. A sub-unit row says so
-  when it is missing.
+* **VRAM *used* needs `CAP_PERFMON` — on older kernels.** Mainline has no sysfs path for
+  Intel VRAM at all, so XPU-TOP queries the driver directly. The *total* works unprivileged.
+  `i915`, and `xe` up to 6.17, gate the *used* figure on `CAP_PERFMON`; `xe` on 6.18+ (Ubuntu
+  26.04's 7.0, 24.04's HWE 7.0) reports it to everyone. A sub-unit row says so when it is
+  missing.
+
+* **A sleeping GPU is left asleep.** Opening an `amdgpu` render node, any `amdgpu` sysfs read
+  up to 6.12 and any `xe` ioctl wakes a runtime-suspended card — so a monitor that polls a
+  hybrid laptop's dGPU keeps it awake and then reports it busy. XPU-TOP reads
+  `power/runtime_status` (which never wakes anything), shows a suspended card as
+  *runtime-suspended*, and drops every delta that spans a suspend.
+
+* **NVIDIA GPUs NVML will not open are still listed.** A pre-Turing card on driver 590+ (it
+  needs the 580 legacy branch), a Blackwell card on the proprietary module (it needs the open
+  module), or a GPU hidden by permissions appears by name, with the reason.
 
 * **New GPUs may show as "Intel Graphics"** if your `/usr/share/hwdata/pci.ids` predates the
   silicon. XPU-TOP carries a built-in table generated from a current upstream `pci.ids`, so
@@ -558,9 +664,10 @@ engines, RAPL power domains, NPU nodes, NVIDIA fan and memory clock, Jetson powe
 
 * **Grace CPU power is not available on DGX Spark.** NVIDIA has stated there is no method to
   monitor GB10 CPU power and no plan to expose the rails, so the field is `N/A`. Server
-  Grace (GH200 / GB200) *does* have an ACPI power meter and XPU-TOP reads it — selecting the
-  CPU rail by `power1_oem_info` and summing across sockets, and rejecting a meter labelled
-  "Module", which on GH200 includes the GPU and its HBM.
+  Grace (GH200 / GB200) *does* have an ACPI power meter and XPU-TOP reads it — by
+  `power1_oem_info`, summed across sockets: the *Grace* socket total (CPU + DRAM + SoC) where
+  present, else the *CPU* rail — never both, since the rail is inside the total — and never
+  the *Module* meter, which includes the GPU and its HBM.
 
 * **NVML is not installed on Jetson Orin**, and that is correct — NVIDIA does not ship it
   there. XPU-TOP falls back to sysfs. On a machine where the NVIDIA kernel driver *is* bound
@@ -577,17 +684,52 @@ engines, RAPL power domains, NPU nodes, NVIDIA fan and memory clock, Jetson powe
 
 | | |
 |---|---|
-| **Linux** | Any distro with kernel 6.2+ · 6.10+ for Intel NPU · 6.14+ for AMD XDNA · `render` group for NPU access · optional `hwdata` for PCI marketing names |
+| **Linux** | Any distro with kernel 6.2+ and glibc 2.38+ · 6.11+ for Intel NPU busy time · 6.14+ for AMD XDNA · `render` group for NPU access · optional `pci.ids` / `hwdata` for PCI marketing names |
+| **Ubuntu** | **24.04 and 26.04 LTS**, checked on both. 26.04 (kernel 7.0, g++ 15, clang 21) covers every feature out of the box. 24.04's GA kernel 6.8 has no `amdxdna` or HSMP hwmon and drives neither Battlemage nor Lunar Lake's GPU — install `linux-generic-hwe-24.04` (now 7.0). One binary runs on both releases (it needs glibc 2.38, so not 22.04). 26.04's `sudo-rs` is fine; `sudo -E` is ignored there |
 | **Windows** | 10 / 11 · elevated prompt improves GPU Engine counter availability |
 | **NVIDIA** | Optional. Any driver with `libnvidia-ml.so.1` / `nvml.dll` — no CUDA toolkit needed. Absent is fine; NVIDIA columns are simply not shown |
 | **Architecture** | x86-64 and aarch64. ARM64 is what DGX Spark, Jetson Thor and Jetson Orin run; the x86-only CPUID paths compile out cleanly there |
-| **Build** | g++ 11+ or MSVC 2019+ · C++17 · no external libraries |
+| **Build** | g++ 11+ (tested 13 and 15), clang 21, or MSVC 2019+ · C++17 (also builds as C++20) · no external libraries |
+
+---
+
+## What it found — AERO.X
+
+![AERO.X results](docs/images/results.png)
+
+XPU-TOP is not the product. It is the instrument we needed before we could build the product.
+
+**AERO.X** is our inference engine for edge deployment — the runtime under our robots'
+language and vision stack. It is not released yet. And the speedups in it did not come from a
+clever kernel; they came from finally being able to see where the time went across engines,
+in one time-aligned view.
+
+Measured on an **Intel Arc Pro B70**, against `openvino_genai` continuous-batching greedy:
+
+| Configuration | tok/s | vs. baseline |
+|---|---:|---:|
+| `openvino_genai` CB greedy (baseline) | 31.0 | 1.00× |
+| Pure greedy decode | 24–26 | 0.8× |
+| **AERO.X** — no draft model | **43.6** | **1.41×** |
+| **AERO.X** — 128-token context | **143.1** | **4.62×** |
+| **AERO.X** — 16,384-token context | **141.3** | **4.56×** |
+| **AERO.X** — 65,536-token context | **129.3** | **4.17×** |
+
+Two things worth pulling out. **1.41× with no draft model at all** — that is not speculative
+decoding doing the work, that is scheduling and memory movement. And **it holds at long
+context**: 4.62× at 128 tokens is a benchmark number, 4.17× at 65,536 tokens is a product.
+Context grew 512× and throughput fell 10%.
+
+AERO.X, its methodology and reproduction steps follow when it is ready. The numbers are here
+now because they are the argument for why the measurement layer was worth open-sourcing first.
+
+> **XPU-TOP is the instrument. AERO.X is what the instrument found.**
 
 ---
 
 ## About Circulus
 
-<img src="images/linkedin-card.png" width="420" align="right" alt="XPU-TOP" />
+<img src="docs/images/linkedin-card.png" width="420" align="right" alt="XPU-TOP" />
 
 [**Circulus**](https://circul.us) builds the brain of robots — on-device AI stacks that let
 machines see, hear and decide without a cloud round-trip.
@@ -596,15 +738,34 @@ Our runtime deliberately splits work across the whole chip: **vision and real-ti
 perception on the NPU, language models on the GPU**, control and orchestration on the CPU.
 We ship that stack on [**pibo**](https://pibo.circul.us), our companion robot, in Seoul city
 care robots and food-manufacturing robots, and in **Manserro**, a K-humanoid built with
-Mandaro and Roboworks. We work with Intel on next-generation physical-AI platforms.
+Mandaro and Roboworks.
 
-Tuning that NPU/GPU/CPU split is a daily engineering problem for us, and we could not see
-it. XPU-TOP is the instrument we built for ourselves, cleaned up and opened.
+We ship on Intel, develop on NVIDIA, and keep AMD as a live second path. We are not neutral
+because we are diplomatic — we are neutral because our bill of materials is. Tuning the
+NPU/GPU/CPU split is a daily engineering problem here, and we could not see it. XPU-TOP is
+the instrument we built for ourselves, cleaned up and opened.
 
-If you are building on-device or physical AI on Intel silicon, we would like to hear from
-you — issues and PRs welcome.
+**If you build silicon, a runtime or a driver for the edge:** we will test on your hardware,
+publish what we find with the same schema we publish everyone else's, and tell you plainly
+what our robots need that your platform does not do yet. We already maintain that list for
+three vendors.
+
+**If you are building Physical AI:** issues and PRs welcome. Reports from Panther Lake,
+Battlemage, Strix Point, Radeon RX 9000, RTX 50-series, DGX Spark and Jetson Thor systems
+are especially useful — that is hardware we either cannot reach or have not stressed the way
+you have.
 
 <br clear="right" />
+
+---
+
+## Releases
+
+See [CHANGELOG.md](CHANGELOG.md). Current release: **v0.6.3** — installers for Linux and Windows, and fixes for the
+latest kernel, driver and silicon releases (Linux 7.3 / 7.4, NVIDIA 620 / CUDA 13.5, Zen 6,
+Panther Lake-H, Crescent Island). v0.6.2 was a second review pass across
+Intel, AMD and NVIDIA, Ubuntu 26.04 support, and the v0.6.1 audit against the latest silicon.
+v0.6.0 added AMD and NVIDIA support, aarch64, and a responsive table.
 
 ---
 
