@@ -6,7 +6,7 @@
 
 **One table for every accelerator in the machine — Intel, AMD and NVIDIA; CPU, iGPU, dGPU and NPU; x86 and ARM; Linux and Windows.**
 
-[![Release](https://img.shields.io/badge/release-v0.6.4-6EE7B7.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v0.6.5-6EE7B7.svg)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%2010%2F11-lightgrey.svg)]()
 [![Vendors](https://img.shields.io/badge/vendors-Intel%20%7C%20AMD%20%7C%20NVIDIA-orange.svg)]()
@@ -111,7 +111,7 @@ No package manager, no submodules, no SDK. One `.cpp` file, C++17, ~8,300 lines.
 
 ```
 +---------------------------------------------------------------------------------------------+
-| XPU-TOP 0.6.4             Linux - xe 1.1.0                                Level Zero 1.28.6 |
+| XPU-TOP 0.6.5             Linux - xe 1.1.0                                Level Zero 1.28.6 |
 | 5 devices / Ubuntu 25.10 - kernel 6.17.0-41-generic             Copyright 2026 Circulus Inc |
 |---------------------------------------------+-----------------------+-----------------------|
 | Idx  Name                               Type|Clk Cur /  Clk Max MHz |Mem Use /  Mem Tot MiB |
@@ -233,7 +233,7 @@ Windows, so every Core, Core Ultra, Xeon, Ryzen, Threadripper and EPYC reports c
 
 ```
 +---------------------------------------------------------------------------------------------+
-| XPU-TOP 0.6.4             Linux - amdgpu 3.61.0                                  ROCm 6.4.1 |
+| XPU-TOP 0.6.5             Linux - amdgpu 3.61.0                                  ROCm 6.4.1 |
 | 4 devices / Ubuntu 25.10 - kernel 6.17.0-41-generic             Copyright 2026 Circulus Inc |
 |---------------------------------------------+-----------------------+-----------------------|
 | Idx  Name                               Type|Clk Cur /  Clk Max MHz |Mem Use /  Mem Tot MiB |
@@ -337,7 +337,7 @@ both. (Layout is real; the readings below are illustrative.)
 
 ```
 +---------------------------------------------------------------------------------------------+
-| XPU-TOP 0.6.4             Linux - nvidia 580.95.05                                CUDA 13.0 |
+| XPU-TOP 0.6.5             Linux - nvidia 580.95.05                                CUDA 13.0 |
 | 3 devices / Ubuntu 24.04.3 LTS - kernel 6.14.0-32-generic       Copyright 2026 Circulus Inc |
 |---------------------------------------------+-----------------------+-----------------------|
 | Idx  Name                               Type|Clk Cur /  Clk Max MHz |Mem Use /  Mem Tot MiB |
@@ -560,11 +560,11 @@ approach. Everything is read from interfaces the OS already ships: no vendor SDK
 | Metric | Linux | Windows 10 / 11 |
 |---|---|---|
 | CPU util | `/proc/stat` | PDH `\Processor Information\% Processor Utility` |
-| CPU clock cur / max | `cpufreq/cpuinfo_avg_freq` / `scaling_cur_freq` (N/A on a core idle for the interval), `cpuinfo_max_freq` | `CallNtPowerInformation` × `% Processor Performance` |
+| CPU clock cur / max | `cpufreq/cpuinfo_avg_freq` / `scaling_cur_freq` (N/A on a core idle for the interval), `cpuinfo_max_freq` | base clock (`CallNtPowerInformation`) × `% Processor Performance`; max N/A — Windows exposes no max-turbo API |
 | CPU core type | `cpu_core` / `cpu_atom` / `cpu_lowpower` sysfs, else `CPUID` `0x1A`; no L3 ⇒ LP-E | `GetLogicalProcessorInformationEx` → `EfficiencyClass` |
 | CPU power | RAPL `energy_uj` (**root**), else the perf `power/energy-pkg/` PMU | N/A |
 | CPU power cap | RAPL `constraint_0_power_limit_uw` (no root); EPYC: `amd_hsmp_hwmon` `power1_cap` | N/A |
-| CPU temp | hwmon `coretemp` / thermal zone | PDH `\Thermal Zone Information\Temperature` (Kelvin) |
+| CPU temp | hwmon `coretemp` / thermal zone | N/A — ACPI thermal zones are listed as sub-units, but they are firmware sensors, not the die |
 | GPU util | `xe` gtidle / `i915` rc6 residency delta | PDH `\GPU Engine` grouped by LUID |
 | GPU clock | `freq0/act_freq` (xe), `rps_act_freq_mhz` (i915) | D3DKMT `KMTQAITYPE_NODEPERFDATA` |
 | GPU memory total | `DRM_IOCTL_XE_DEVICE_QUERY` / `DRM_IOCTL_I915_QUERY` on the render node | `\GPU Adapter Memory` + DXGI totals |
@@ -584,7 +584,7 @@ approach. Everything is read from interfaces the OS already ships: no vendor SDK
 | **AMD GPU clock** | hwmon `freq1_input`, peak from `pp_dpm_sclk` | D3DKMT `NODEPERFDATA` |
 | **AMD GPU power / cap** | dGPU: hwmon `power1_average` / `power1_cap`. APU: `gpu_metrics` GFX power; `power1` is the socket | N/A |
 | **AMD GPU temp / fan** | hwmon `temp*_label` (edge / junction / mem), `fan1_input` | D3DKMT `ADAPTERPERFDATA` |
-| **AMD CPU temp** | `k10temp`, preferring `Tdie` over `Tctl`; else APU `gpu_metrics` core temps | PDH Thermal Zone |
+| **AMD CPU temp** | `k10temp`, preferring `Tdie` over `Tctl`; else APU `gpu_metrics` core temps | N/A (ACPI zones listed, not the die) |
 | **AMD NPU** | `gpu_metrics` 3.0 per-column activity, IPU power and clock; name from `vbnv` | N/A |
 | **AMD core type** | `CPUID` `0x80000026` EBX[31:28], pinned per core | `EfficiencyClass`, else the same `CPUID` |
 
@@ -789,8 +789,9 @@ you have.
 
 ## Releases
 
-See [CHANGELOG.md](CHANGELOG.md). Current release: **v0.6.4** — AMD CPU watts without root on Ryzen APUs, and the full
-unprivileged detail set for Radeon and NVIDIA GPUs. v0.6.3 added installers for Linux and
+See [CHANGELOG.md](CHANGELOG.md). Current release: **v0.6.5** — a Windows review (engine busy, clocks, NPU rows, APU
+classification, ARM64 installer) and the latest kernel fixes. v0.6.4 added AMD CPU watts
+without root on Ryzen APUs and the full unprivileged detail set for Radeon and NVIDIA GPUs. v0.6.3 added installers for Linux and
 Windows, and fixes for the
 latest kernel, driver and silicon releases (Linux 7.3 / 7.4, NVIDIA 620 / CUDA 13.5, Zen 6,
 Panther Lake-H, Crescent Island). v0.6.2 was a second review pass across

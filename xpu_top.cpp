@@ -62,7 +62,7 @@
 //    RAM           GlobalMemoryStatusEx
 //    GPU list      DXGI IDXGIFactory1::EnumAdapters1 (name, dedicated/shared memory)
 //    GPU util      PDH  \GPU Engine(*)\Utilization Percentage, grouped by LUID,
-//                  summed per engine type, device util = max over engine types
+//                  summed per physical engine, max per engine type, device util = max
 //    GPU memory    PDH  \GPU Adapter Memory(*)\Dedicated Usage / Shared Usage
 //    GPU clock     D3DKMT NODEPERFDATA; NVML on NVIDIA
 //    GPU power     N/A on Intel and AMD - no public counter.  NVML supplies real
@@ -79,7 +79,7 @@
 //  Build: ./build.sh   (Linux)   |   build.bat   (Windows)
 // ============================================================================
 
-#define XPU_TOP_VERSION   "0.6.4"
+#define XPU_TOP_VERSION   "0.6.5"
 #define XPU_TOP_NAME      "XPU-TOP"
 #define XPU_TOP_COPYRIGHT "Copyright 2026 Circulus Inc"
 
@@ -351,7 +351,7 @@ template <typename F>
 static bool with_cpu_pinned(int cpu, F fn) {
 #if IS_WINDOWS
     HANDLE th = GetCurrentThread();
-    if (cpu >= 64) return false;                 // single processor group only
+    if (cpu < 0 || cpu >= (int)(sizeof(DWORD_PTR) * 8)) return false;   // group 0 only; 32 on x86
     DWORD_PTR prev = SetThreadAffinityMask(th, (DWORD_PTR)1 << cpu);
     if (!prev) return false;
     fn();
@@ -1104,7 +1104,9 @@ static void nvml_init(NvmlState& st) {
             g.prev_mj = mj; g.prev_mj_ns = now_ns_mono(); g.have_prev_mj = true;
         }
         if (L.DeviceGetFieldValues) {
-            NvmlFieldValue fv[2];
+            // One spare entry: drivers 580.178 / 595.91 can write one past
+            // the count (go-nvml eb355e9).
+            NvmlFieldValue fv[3];
             memset(fv, 0, sizeof(fv));
             fv[0].fieldId = 197; fv[1].fieldId = 198;
             if (L.DeviceGetFieldValues(g.dev, 2, fv) == NVML_OK &&
@@ -1422,7 +1424,7 @@ static void nvml_fill_details(NvmlLib& L, NvGpu& g, Device& out, int idx) {
 
     // ---- field values: memory temperature, Grace module power, PCIe bytes ----
     if (L.DeviceGetFieldValues) {
-        NvmlFieldValue fv[4];
+        NvmlFieldValue fv[5];                   // one spare entry, see nvml_init
         memset(fv, 0, sizeof(fv));
         fv[0].fieldId = 82;                     // NVML_FI_DEV_MEMORY_TEMP (C)
         fv[1].fieldId = 186; fv[1].scopeId = 1; // POWER_INSTANT, MODULE scope (Grace: CPU+GPU)
@@ -4032,7 +4034,8 @@ static const PciName NVIDIA_GPU_IDS[] = {
     {0x27b6,"L2"}, {0x27b8,"L4"},             // two-character models the generator dropped
     {0x290a,"B200"},                           // B100 rows stay unnamed: upstream conflicts
     {0x3002,"GR100"}, {0x307e,"GR100"}, {0x307f,"GR100"},
-    {0x3041,"VR NVL72"},                       // driver 620 supported-GPU list
+    {0x3041,"VR NVL72 / NVL4"},                // pci.ids 2026.12.10
+    {0x2682,"GeForce RTX 4090 Ti"},
     // pci.ids 2026.11.14 / driver 620.70.06
     {0x2bbd,"RTX PRO 5500 Blackwell Workstation Edition"},
     {0x2f02,"GeForce RTX 5070 SUPER"},
@@ -6649,11 +6652,29 @@ static void linux_sample(LinuxState& st, Sample& s) {
             if      (rd_opt_ll(gc.hwmon + "/power1_max",       lim, 1e-6) && lim.v > 0) g.power_limit_w = lim;
             else if (rd_opt_ll(gc.hwmon + "/power1_rated_max", lim, 1e-6) && lim.v > 0) g.power_limit_w = lim;
             else if (rd_opt_ll(gc.hwmon + "/power1_cap",       lim, 1e-6) && lim.v > 0) g.power_limit_w = lim;
+            // xe 6.17 - 7.4-rc5 (fixed by 6126421f7b24): when the boot-time
+            // power-unit read fails, Battlemage / Crescent Island report every
+            // power limit 8x too high.  A limit above the board's rated max -
+            // or above 1 kW where that file is hidden - is that bug, not a
+            // setting, and is dropped.
+            Opt rated;
+            rd_opt_ll(gc.hwmon + "/power1_rated_max", rated, 1e-6);
+            auto implausible = [&](double w) {
+                return (rated.has && rated.v > 0) ? (w > rated.v * 1.5) : (w > 1000.0);
+            };
+            if (g.power_limit_w.has && implausible(g.power_limit_w.v)) {
+                g.power_limit_w = Opt();
+                SubUnit su;
+                su.owner = "GPU" + to_string(gidx);
+                su.name  = "power limit: implausible (xe unit bug before 7.4) - not shown";
+                g.subs.push_back(su);
+            }
             for (auto& kv : { make_pair("power1_rated_max", string("board rated max")),
                               make_pair("power1_cap",        string("PL2 burst limit")),
                               make_pair("power1_crit",       string("I1 critical protection")) }) {
                 Opt v;
                 if (!rd_opt_ll(gc.hwmon + "/" + kv.first, v, 1e-6) || v.v <= 0) continue;
+                if (kv.first != string("power1_rated_max") && implausible(kv.first == string("power1_crit") ? v.v / 2 : v.v)) continue;
                 SubUnit su;
                 su.owner   = "GPU" + to_string(gidx);
                 su.name    = kv.second;
@@ -6672,8 +6693,13 @@ static void linux_sample(LinuxState& st, Sample& s) {
                     if (!rd_opt_ll(ti + "_input", tc, 1e-3)) continue;
                     string lbl;
                     rd_str(ti + "_label", lbl);
+                    // A sensor that reads 0 C or below is invalid (BMG reports
+                    // 0 for absent channels).  The memory-controller sensor is
+                    // only trustworthy from 7.4 (four decode fixes in -rc3).
+                    if (tc.v <= 0) continue;
                     if (!first.has) first = tc;
                     if (lbl == "pkg" || lbl == "package") { if (!pkg.has) pkg = tc; continue; }
+                    if (lbl == "mctrl" && !kernel_at_least(7, 4)) continue;
                     if (!lbl.empty()) {
                         SubUnit su;
                         su.owner = "GPU" + to_string(gidx);
@@ -7151,6 +7177,11 @@ typedef struct {
 } XPU_ADAPTER_PERFDATACAPS;
 
 #define XPU_KMTQAITYPE_ADAPTERADDRESS       6
+#define XPU_KMTQAITYPE_ADAPTERREGISTRYINFO  8    // D3DKMT_ADAPTERREGISTRYINFO
+#define XPU_KMTQAITYPE_ADAPTERTYPE          15   // D3DKMT_ADAPTERTYPE bitfield (UINT)
+#define XPU_ADAPTERTYPE_COMPUTEONLY         (1u << 11)
+#define XPU_ADAPTERTYPE_HYBRID_INTEGRATED   (1u << 5)
+#define XPU_KMTQAITYPE_PHYSICALADAPTERDEVICEIDS 31  // D3DKMT_QUERY_DEVICE_IDS
 #define XPU_KMTQAITYPE_DRIVERVERSION        13   // WDDM model level (e.g. 3200)
 #define XPU_KMTQAITYPE_UMD_DRIVER_VERSION   18   // vendor version, 4 x WORD
 #define XPU_KMTQAITYPE_NODEPERFDATA         61
@@ -7315,6 +7346,20 @@ struct WildCounter {
     }
 };
 
+// AMD APU iGPUs.  Their "dedicated" memory is a BIOS carveout - up to 96 GB on
+// Strix Halo - so the >1 GiB rule would call them discrete.
+static bool amd_apu_device(UINT dev) {
+    static const UINT IDS[] = { 0x1586,  // Strix Halo (8050S / 8060S)
+                                0x150e,  // Strix Point (880M / 890M)
+                                0x1114, 0x1902,                  // Krackan
+                                0x15bf, 0x15c8, 0x1900, 0x1901, // Phoenix / Hawk Point
+                                0x1681,                          // Rembrandt
+                                0x164e, 0x13c0,                  // Raphael / Granite Ridge
+                                0x15e7, 0x1636, 0x1638, 0x164c, 0x15d8, 0x15dd, 0x163f, 0x1435 };
+    for (UINT i : IDS) if (i == dev) return true;
+    return false;
+}
+
 struct WinAdapter {
     string name;
     string luid;              // luid_0xHHHHHHHH_0xLLLLLLLL
@@ -7323,7 +7368,7 @@ struct WinAdapter {
     string driver_date;
     double dedicated_mib = 0;
     double shared_mib    = 0;
-    bool   is_npu        = false;
+    bool   integrated    = false;   // known iGPU: never "Dedicated", whatever its carveout
     LUID   raw_luid      = {};
     UINT   vendor_id     = 0;
     UINT   device_id     = 0;
@@ -7396,6 +7441,7 @@ static void win_enum_dxgi(WinState& st) {
                 a.raw_luid      = d.AdapterLuid;
                 a.bus_id        = sfmt("%04X:%04X", d.VendorId, d.DeviceId);
                 a.vendor_id     = d.VendorId;
+                if (d.VendorId == 0x1002 && amd_apu_device(d.DeviceId)) a.integrated = true;
                 a.device_id     = d.DeviceId;
                 a.dedicated_mib = (double)d.DedicatedVideoMemory / (1024.0 * 1024.0);
                 a.shared_mib    = (double)d.SharedSystemMemory   / (1024.0 * 1024.0);
@@ -7411,9 +7457,16 @@ static void win_enum_dxgi(WinState& st) {
                         a.driver_ver = fmt_umd_version(uv.DriverVersion);
                     XPU_ADAPTERADDRESS ad;
                     memset(&ad, 0, sizeof(ad));
-                    if (st.kmt.info(h, XPU_KMTQAITYPE_ADAPTERADDRESS, &ad, sizeof(ad)))
+                    // An all-zero address on a non-PCI (ACPI) iGPU such as
+                    // Adreno is not a real bus location.
+                    if (st.kmt.info(h, XPU_KMTQAITYPE_ADAPTERADDRESS, &ad, sizeof(ad)) &&
+                        (ad.BusNumber || ad.DeviceNumber || ad.FunctionNumber || a.vendor_id == 0x8086))
                         a.bus_id = sfmt("0000:%02X:%02X.%X", ad.BusNumber, ad.DeviceNumber,
                                         ad.FunctionNumber);
+                    UINT at = 0;
+                    if (st.kmt.info(h, XPU_KMTQAITYPE_ADAPTERTYPE, &at, sizeof(at)) &&
+                        (at & XPU_ADAPTERTYPE_HYBRID_INTEGRATED))
+                        a.integrated = true;
                     UINT wddm = 0;
                     if (st.versions.wddm.empty() &&
                         st.kmt.info(h, XPU_KMTQAITYPE_DRIVERVERSION, &wddm, sizeof(wddm)) && wddm)
@@ -7480,7 +7533,7 @@ static map<pair<int, int>, string> win_detect_core_types() {
             WORD gc = e->Processor.GroupCount ? e->Processor.GroupCount : 1;
             for (WORD g = 0; g < gc; g++) {
                 const GROUP_AFFINITY& ga = e->Processor.GroupMask[g];
-                for (int bit = 0; bit < 64; bit++) {
+                for (int bit = 0; bit < (int)(sizeof(KAFFINITY) * 8); bit++) {
                     if (ga.Mask & ((KAFFINITY)1 << bit)) {
                         effOf[{ (int)ga.Group, bit }] = eff;
                         classes.insert(eff);
@@ -7627,7 +7680,7 @@ static void win_init(WinState& st) {
             const WinAdapter* primary = nullptr;
             for (const auto& a : st.adapters) {
                 if (!primary) primary = &a;
-                if (a.dedicated_mib > 1024.0) { primary = &a; break; }
+                if (!a.integrated && a.dedicated_mib > 1024.0) { primary = &a; break; }
             }
             if (primary) {
                 v.gpu_driver      = primary->driver_ver;
@@ -7716,17 +7769,15 @@ static void win_sample(WinState& st, Sample& s) {
         su.util_pct.set(min(100.0, max(0.0, c.util)));
         auto tit = st.core_types.find({ c.group, c.cpu });
         if (tit != st.core_types.end()) su.core_type = tit->second;
-        // The ProcessorInformation array is in the same (group, cpu) order.
-        if ((size_t)ci < st.cpu_max_mhz_per.size() && st.cpu_max_mhz_per[(size_t)ci] > 0)
-            su.clock_max_mhz.set((double)st.cpu_max_mhz_per[(size_t)ci]);
-        else if (st.cpu_max_mhz > 0)
-            su.clock_max_mhz.set((double)st.cpu_max_mhz);
+        // PROCESSOR_POWER_INFORMATION.MaxMhz is the NOMINAL (base) clock -
+        // Task Manager's "Base speed" - not the turbo maximum, so it is never
+        // shown as "Clk Max".  It is only the base the current clock is scaled
+        // from.  Windows has no public max-turbo interface: Clk Max is N/A.
         cpu.subs.push_back(su);
         coreInst.push_back(c.inst);
         ci++;
     }
 
-    if (st.cpu_max_mhz > 0) cpu.clock_max_mhz.set((double)st.cpu_max_mhz);
     {
         auto it = st.cpuPerf.values.find("_Total");
         if (it != st.cpuPerf.values.end() && st.cpu_max_mhz > 0)
@@ -7738,31 +7789,50 @@ static void win_sample(WinState& st, Sample& s) {
                 if (pit == st.cpuPerf.values.end()) continue;
                 // % Processor Performance is relative to that core's own nominal
                 // clock, so a P-core and an E-core scale off different bases.
-                double base = cpu.subs[k].clock_max_mhz.has ? cpu.subs[k].clock_max_mhz.v
-                                                            : (double)st.cpu_max_mhz;
+                // The ProcessorInformation array is in the same (group, cpu) order.
+                double base = (k < st.cpu_max_mhz_per.size() && st.cpu_max_mhz_per[k] > 0)
+                            ? (double)st.cpu_max_mhz_per[k] : (double)st.cpu_max_mhz;
                 cpu.subs[k].clock_mhz.set(base * pit->second / 100.0);
             }
         }
-        if (cpu.clock_cur_mhz.has && cpu.clock_max_mhz.has && cpu.clock_cur_mhz.v > cpu.clock_max_mhz.v)
-            cpu.clock_max_mhz = cpu.clock_cur_mhz;   // turbo above the rated max
+        if (st.cpu_max_mhz > 0) {
+            SubUnit su;
+            su.owner = "CPU";
+            su.name  = sfmt("base clock %lu MHz (Windows exposes no max turbo)", (unsigned long)st.cpu_max_mhz);
+            cpu.subs.push_back(su);
+        }
     }
 
     system_mem_mib(cpu.mem_total_mib, cpu.mem_used_mib);
 
-    // temperature: ACPI thermal zones report Kelvin
-    {
-        double best = -1;
-        for (auto& kv : st.thermal.values)
-            if (kv.second > 200.0 && kv.second < 500.0) best = max(best, kv.second);
-        if (best > 0) cpu.temp_c.set(best - 273.15);
-    }
+    // ACPI thermal zones (Kelvin).  A _TZ zone is whatever the firmware
+    // vendor wired up - often a fixed value (27.8 C is common), a skin or a
+    // chassis sensor - not the CPU die, so it is listed by name and never
+    // used as the CPU temperature.  Windows has no public die-temperature API.
+    for (auto& kv : st.thermal.values)
+        if (kv.second > 200.0 && kv.second < 500.0) {
+            SubUnit su;
+            su.owner = "CPU";
+            su.name  = sfmt("ACPI thermal zone %s: %.1f C (not the die)", kv.first.c_str(), kv.second - 273.15);
+            cpu.subs.push_back(su);
+        }
 
     // ---- system power ----
     // First choice: an EMI power meter, if the OEM shipped one.
     {
+        // Whole-system meter: never the CPU row.  A "_Total" instance, when
+        // present, already contains the others and is used alone.
         double mw = 0; bool any = false;
-        for (auto& kv : st.powerMeter.values) { mw += kv.second; any = true; }
-        if (any && mw > 0) { s.system_power_w.set(mw / 1000.0); cpu.power_w.set(mw / 1000.0); }
+        auto t = st.powerMeter.values.find("_Total");
+        if (t != st.powerMeter.values.end()) { mw = t->second; any = true; }
+        else for (auto& kv : st.powerMeter.values) { mw += kv.second; any = true; }
+        if (any && mw > 0) {
+            s.system_power_w.set(mw / 1000.0);
+            SubUnit su;
+            su.owner = "CPU"; su.name = "system power meter (whole machine)";
+            su.power_w.set(mw / 1000.0);
+            cpu.subs.push_back(su);
+        }
     }
     // Fallback: battery discharge rate.  Only meaningful while on battery, and
     // it is whole-system draw, so it is never attributed to the CPU row.
@@ -7782,11 +7852,27 @@ static void win_sample(WinState& st, Sample& s) {
 
     // -------------------------------------------------- GPU engines by LUID -
     // luid -> engtype -> util
+    // Task Manager's arithmetic: sum the processes on each PHYSICAL engine
+    // ("..._phys_0_eng_3_engtype_..."), then take the busiest engine of each
+    // type.  Summing engines of one type (two NVDEC / VideoDecode units, the
+    // several Copy engines) made two half-busy decoders read 100 %.
     map<string, map<string, double>> engines;
-    for (auto& kv : st.gpuEngine.values) {
-        string luid, eng;
-        if (!parse_engine_instance(kv.first, luid, eng)) continue;
-        engines[luid][eng] += kv.second;
+    {
+        map<string, map<string, double>> perEng;     // luid -> engine id -> util
+        map<string, map<string, string>> typeOf;     // luid -> engine id -> engtype
+        for (auto& kv : st.gpuEngine.values) {
+            string luid, eng;
+            if (!parse_engine_instance(kv.first, luid, eng)) continue;
+            size_t a = kv.first.find("_phys_"), b = kv.first.find("_engtype_");
+            string id = (a != string::npos && b != string::npos && b > a) ? kv.first.substr(a, b - a) : eng;
+            perEng[luid][id] += kv.second;
+            typeOf[luid][id] = eng;
+        }
+        for (auto& L : perEng)
+            for (auto& E : L.second) {
+                double& d = engines[L.first][typeOf[L.first][E.first]];
+                d = max(d, min(100.0, E.second));
+            }
     }
     map<string, double> memDed, memShr;
     for (auto& kv : st.gpuMemDed.values) { string l = parse_adapter_instance(kv.first); if (!l.empty()) memDed[l] += kv.second; }
@@ -7900,7 +7986,7 @@ static void win_sample(WinState& st, Sample& s) {
         g.bus_id     = a.bus_id;
         // Integrated GPUs report little or no dedicated video memory; discrete
         // cards report the real VRAM size.  1 GiB is a safe discriminator.
-        bool discrete = a.dedicated_mib > 1024.0;
+        bool discrete = !a.integrated && a.dedicated_mib > 1024.0;
         g.mem_kind = discrete ? "Dedicated" : "Shared";
         double tot = discrete ? a.dedicated_mib : (a.dedicated_mib + a.shared_mib);
         if (tot > 0) g.mem_total_mib.set(tot);
@@ -7955,23 +8041,73 @@ static void win_sample(WinState& st, Sample& s) {
         s.devices.push_back(g);
         gidx++;
     }
+    // NVIDIA GPUs that NVML sees but DXGI does not - TCC or MCDM compute-only
+    // mode (datacenter cards, a GPU set to compute) - get their own rows rather
+    // than vanishing or being mistaken for an NPU below.
+    for (auto& ng : st.nvml.gpus) {
+        if (ng.claimed) continue;
+        ng.claimed = true;
+        Device g;
+        nvml_fill_device(st.nvml, ng, g, gidx);
+        g.driver = "nvidia (tcc/mcdm)";
+        s.devices.push_back(g);
+        gidx++;
+    }
 
     // ------------------------------------------------------------- NPU -----
-    // An MCDM compute-only device (the NPU) shows up in \GPU Engine under a
-    // LUID that belongs to no DXGI adapter.  WARP / Basic Render Driver also
-    // produces engine instances, so its LUID is excluded explicitly.
+    // An MCDM compute-only device (the NPU) is an adapter DXGI does not list.
+    // Its LUID shows up in \GPU Engine only while some process holds the
+    // device, but in \GPU Adapter Memory permanently - so both are scanned,
+    // and the row does not come and go with the workload.  WARP / Basic Render
+    // Driver is excluded, and so is any NVIDIA LUID (a compute-mode GPU,
+    // handled above through NVML).  Each LUID is named from its own D3DKMT
+    // registry info, so two accelerators do not share one name.
+    set<string> npuLuids;
+    for (auto& e : engines) npuLuids.insert(e.first);
+    for (auto& e : memDed)  npuLuids.insert(e.first);
+    for (auto& e : memShr)  npuLuids.insert(e.first);
     int nidx = 0;
-    for (auto& e : engines) {
-        if (knownLuids.count(e.first) || st.software_luids.count(e.first)) continue;
+    for (const string& lk : npuLuids) {
+        if (knownLuids.count(lk) || st.software_luids.count(lk)) continue;
+        unsigned hi = 0, lo = 0;
+        string name;
+        unsigned vendor = 0;
+        bool computeOnly = false;
+        if (sscanf(lk.c_str(), "luid_0x%x_0x%x", &hi, &lo) == 2) {
+            LUID l; l.HighPart = (LONG)hi; l.LowPart = lo;
+            st.kmt.with(l, [&](XPU_KMT_HANDLE h) {
+                struct { WCHAR Adapter[MAX_PATH], Bios[MAX_PATH], Dac[MAX_PATH], Chip[MAX_PATH]; } ri;
+                memset(&ri, 0, sizeof(ri));
+                if (st.kmt.info(h, XPU_KMTQAITYPE_ADAPTERREGISTRYINFO, &ri, sizeof(ri))) {
+                    ri.Adapter[MAX_PATH - 1] = 0;
+                    name = trim(w2u(ri.Adapter));
+                }
+                struct { UINT PhysicalAdapterIndex; UINT VendorID, DeviceID, SubVendorID, SubSystemID,
+                         RevisionID, BusType; } ids;
+                memset(&ids, 0, sizeof(ids));
+                if (st.kmt.info(h, XPU_KMTQAITYPE_PHYSICALADAPTERDEVICEIDS, &ids, sizeof(ids)))
+                    vendor = ids.VendorID;
+                UINT at = 0;
+                if (st.kmt.info(h, XPU_KMTQAITYPE_ADAPTERTYPE, &at, sizeof(at)))
+                    computeOnly = (at & XPU_ADAPTERTYPE_COMPUTEONLY) != 0;
+            });
+        }
+        if (vendor == 0x10DE) continue;              // a GPU in compute mode, not an NPU
+        bool active = engines.count(lk) > 0;
+        // A LUID seen only in Adapter Memory must prove it is a compute-only
+        // (MCDM) device; otherwise it could be a virtual or indirect display.
+        if (!active && (name.empty() || !computeOnly)) continue;
         Device n;
         n.index    = nidx;
         n.type     = "NPU";
-        n.name     = st.npu_name.empty() ? ("Compute Accelerator (" + e.first + ")") : st.npu_name;
+        n.name     = !name.empty() ? tidy_name(name)
+                   : st.npu_name.empty() ? ("Compute Accelerator (" + lk + ")") : st.npu_name;
         n.driver     = "mcdm";
         n.driver_ver = st.versions.npu_driver;
-        n.bus_id     = e.first;
+        n.bus_id     = lk;
         n.mem_kind   = "Shared";
-        fill_engine_device(n, e.first, false, false);
+        fill_engine_device(n, lk, false, false);
+        if (!active) n.util_pct.set(0.0);        // no engine instance: nothing is running on it
         s.devices.push_back(n);
         nidx++;
     }
@@ -8133,7 +8269,7 @@ static void render_table(FILE* o, const Sample& s, bool show_subs, VersionsMode 
     } else {
         // Two lines, five slots:
         //
-        //   XPU-TOP 0.6.4        Linux - nvidia 580.95.05             CUDA 13.3
+        //   XPU-TOP 0.6.5        Linux - nvidia 580.95.05             CUDA 13.3
         //   5 devices / Ubuntu 24.04.3 LTS - kernel 6.14.0-32   Copyright 2026 ...
         //
         // Line 1 is what the tool is and what it is talking to: our version, the
@@ -8520,7 +8656,7 @@ static void print_help(FILE* o) {
 "DRIVER / FIRMWARE VERSIONS  (shown in the table header, --no-versions hides it)\n"
 "  The header is two lines: what the tool is and what it is talking to, then\n"
 "  what it found and what it is running on.\n"
-"    XPU-TOP 0.6.4        Linux - nvidia 580.95.05                    CUDA 13.0\n"
+"    XPU-TOP 0.6.5        Linux - nvidia 580.95.05                    CUDA 13.0\n"
 "    3 devices / Ubuntu 24.04.3 LTS - kernel 6.14.0-32   Copyright 2026 Circulus Inc\n"
 "  The right-hand slot names the compute runtime that belongs to THIS machine's\n"
 "  GPU - CUDA on NVIDIA, ROCm on AMD, Level Zero on Intel - so only the one that\n"
@@ -8764,12 +8900,14 @@ static void print_help(FILE* o) {
 "                       Linux (Ubuntu 24.04/26.04)    Windows 10/11\n"
 "  CPU util             /proc/stat                    PDH Processor Information\n"
 "  CPU core types       cpu_core / cpu_atom sysfs     EfficiencyClass (WinAPI)\n"
-"  CPU clock cur/max    cpufreq sysfs                 NtPowerInformation x PDH\n"
+"  CPU clock cur/max    cpufreq sysfs                 base x PDH %% Perf / N/A\n"
 "  CPU memory           /proc/meminfo                 GlobalMemoryStatusEx\n"
-"  CPU power            RAPL energy_uj (needs root)   Power Meter counter or N/A\n"
+"  CPU power            RAPL energy_uj (needs root)   N/A (system Power Meter,\n"
+"                                                     if any, is a sub-unit)\n"
 "  CPU power cap        RAPL constraint_0 (no root);  N/A\n"
 "                       EPYC: amd_hsmp_hwmon\n"
-"  CPU temperature      hwmon coretemp / thermal zone PDH Thermal Zone (Kelvin)\n"
+"  CPU temperature      hwmon coretemp / thermal zone N/A (ACPI zones listed\n"
+"                                                     as sub-units, not the die)\n"
 "  GPU util             xe/i915 idle residency        PDH GPU Engine\n"
 "  GPU clock cur/max    xe/i915 freq sysfs            D3DKMT NODEPERFDATA\n"
 "  GPU memory total     xe/i915 query ioctl (dGPU)     PDH GPU Adapter Memory + DXGI\n"

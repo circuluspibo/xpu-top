@@ -21,14 +21,38 @@ param(
     [switch]$NoPath
 )
 $ErrorActionPreference = 'Stop'
+$ProgressPreference    = 'SilentlyContinue'    # PS 5.1's progress bar makes downloads crawl
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072 } catch {}  # TLS 1.2
 $RepoRaw = if ($env:XPU_TOP_RAW) { $env:XPU_TOP_RAW } else { 'https://raw.githubusercontent.com/circuluspibo/xpu-top/main' }
 $Exe = 'xpu-top.exe'
 
 function Step($m) { Write-Host "`n==> $m" -ForegroundColor Cyan }
 function Say($m)  { Write-Host "  $m" }
 
-function Get-UserPath { [Environment]::GetEnvironmentVariable('Path', 'User') }
-function Set-UserPath($v) { [Environment]::SetEnvironmentVariable('Path', $v, 'User') }
+# The user PATH is read and written RAW (REG_EXPAND_SZ): the .NET Environment
+# API returns it expanded and writes it back as REG_SZ, which would freeze
+# entries like %USERPROFILE%\... forever.
+function Get-UserPath {
+    $k = Get-Item -Path 'HKCU:\Environment'
+    $k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+}
+function Set-UserPath($v) {
+    Set-ItemProperty -Path 'HKCU:\Environment' -Name Path -Value $v -Type ExpandString
+    # Tell running Explorer / terminals that the environment changed.
+    try {
+        Add-Type -Namespace XpuTop -Name Native -MemberDefinition '[DllImport("user32.dll", CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr h, uint m, UIntPtr w, string l, uint f, uint t, out UIntPtr r);' -ErrorAction SilentlyContinue
+        $r = [UIntPtr]::Zero
+        [void][XpuTop.Native]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 2000, [ref]$r)
+    } catch {}
+}
+
+# Native ARM64 Windows (Snapdragon X, NVIDIA N1X): build an ARM64 binary.  An
+# x64 build would run under emulation and could not load an ARM64-only
+# nvml.dll.
+$Arm64 = $false
+try {
+    $Arm64 = ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').PROCESSOR_ARCHITECTURE -eq 'ARM64')
+} catch {}
 
 if ($Uninstall) {
     Step "Removing xpu-top"
@@ -38,7 +62,7 @@ if ($Uninstall) {
         $parts = $p.Split(';') | Where-Object { $_ -and ($_.TrimEnd('\') -ne $InstallDir.TrimEnd('\')) }
         Set-UserPath ($parts -join ';'); Say "PATH entry removed"
     }
-    exit 0
+    return      # not "exit": in the one-line install that would close the user's window
 }
 
 Write-Host "XPU-TOP installer - Copyright 2026 Circulus Inc"
@@ -66,11 +90,13 @@ try {
     # MSVC: use the newest Visual Studio / Build Tools with the C++ workload.
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue) -and (Test-Path $vswhere)) {
-        $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        $comp = if ($Arm64) { 'Microsoft.VisualStudio.Component.VC.Tools.ARM64' } else { 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64' }
+        $bat  = if ($Arm64) { 'vcvarsarm64.bat' } else { 'vcvars64.bat' }
+        $vs = & $vswhere -latest -products * -requires $comp -property installationPath
         if ($vs) {
-            $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+            $vcvars = Join-Path $vs ('VC\Auxiliary\Build\' + $bat)
             if (Test-Path $vcvars) {
-                Say "compiler: MSVC ($vs)"
+                Say ("compiler: MSVC ($vs)" + $(if ($Arm64) { ' - ARM64' } else { '' }))
                 $cmd = "`"$vcvars`" >nul && cd /d `"$work`" && cl /nologo /EHsc /O2 /std:c++17 /utf-8 /DUNICODE /D_UNICODE `"$src`" /Fe:$Exe /link pdh.lib dxgi.lib dxguid.lib powrprof.lib advapi32.lib version.lib gdi32.lib"
                 cmd /c $cmd | Out-Host
                 $built = Test-Path $out
@@ -90,12 +116,19 @@ try {
         & g++ -O2 -std=c++17 -static -o $out $src -lpdh -ldxgi -ldxguid -lpowrprof -ladvapi32 -lole32 -lversion -lgdi32
         $built = Test-Path $out
     }
+    # MSYS2 clangarm64 / llvm-mingw ship clang++ rather than g++.
+    if (-not $built -and (Get-Command clang++ -ErrorAction SilentlyContinue)) {
+        Say "compiler: clang++ (MinGW)"
+        & clang++ -O2 -std=c++17 -static -o $out $src -lpdh -ldxgi -ldxguid -lpowrprof -ladvapi32 -lole32 -lversion -lgdi32
+        $built = Test-Path $out
+    }
     if (-not $built) {
         throw @"
 No working C++ compiler found.  Install one of:
   - Visual Studio Build Tools with "Desktop development with C++":
       winget install Microsoft.VisualStudio.2022.BuildTools --override "--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive"
-  - MinGW-w64 (e.g. MSYS2: pacman -S mingw-w64-ucrt-x86_64-gcc, then add ucrt64\bin to PATH)
+  - MinGW-w64 (e.g. MSYS2: pacman -S mingw-w64-ucrt-x86_64-gcc, then add ucrt64\bin to PATH;
+    on ARM64: pacman -S mingw-w64-clang-aarch64-clang, then add clangarm64\bin)
 and run this installer again.
 "@
     }

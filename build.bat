@@ -24,7 +24,7 @@ if %errorlevel%==0 (
 where g++ >nul 2>nul
 if %errorlevel%==0 (
     echo Building with MinGW-w64 g++ ...
-    g++ -O2 -std=c++17 -Wall -Wextra -o %OUT% %SRC% -lpdh -ldxgi -ldxguid -lpowrprof -ladvapi32 -lole32 -lversion -lgdi32
+    g++ -O2 -std=c++17 -Wall -Wextra -static -o %OUT% %SRC% -lpdh -ldxgi -ldxguid -lpowrprof -ladvapi32 -lole32 -lversion -lgdi32
     if errorlevel 1 goto :fail
     goto :done
 )

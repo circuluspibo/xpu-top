@@ -4,6 +4,69 @@ All notable changes to XPU-TOP. This project follows [Semantic Versioning](https
 
 ---
 
+## [0.6.5] — 2026-12
+
+**A Windows review, and the latest kernel fixes.**
+
+### Fixed — Windows, wrong numbers
+
+- **GPU engine busy was summed across engines of one type.** Two half-busy video decoders (or
+  NVIDIA's several copy engines) read 100 %. Busy is now summed over processes per *physical*
+  engine and the busiest engine of each type is shown — Task Manager's arithmetic.
+- **"Clk Max" was the base clock.** `PROCESSOR_POWER_INFORMATION.MaxMhz` is the nominal clock
+  (Task Manager's "Base speed"), so a 5.7 GHz part read "3700 max", and the code then raised
+  "max" to the current clock. Windows has no public max-turbo interface: Clk Max is N/A, the base
+  clock is listed as a sub-unit and is only used to scale the current clock.
+- **An ACPI thermal zone was shown as the CPU temperature.** `_TZ` zones are whatever the firmware
+  wired up — often a fixed 27.8 °C, a skin or a chassis sensor. They are listed by name and never
+  used as the CPU die temperature.
+- **The system power meter was put on the CPU row** and could be double-counted with its
+  `_Total` instance. It is now a whole-machine sub-unit only.
+- **AMD APUs counted as discrete GPUs.** Strix Halo's carveout (up to 96 GB of "dedicated"
+  memory) passed the >1 GiB rule. Known APU device IDs and the D3DKMT hybrid-integrated flag now
+  mark them integrated, so the header describes the real dGPU.
+
+### Fixed — Windows, missing or unstable rows
+
+- **NPUs no longer vanish when idle.** An MCDM device appears in `\GPU Engine` only while a
+  process holds it; `\GPU Adapter Memory` is scanned too. A memory-only device must report the
+  D3DKMT compute-only flag, so a virtual display is never taken for an NPU.
+- **Each NPU is named from its own adapter** (D3DKMT registry info), not the first Compute
+  Accelerator key, so Intel, AMD and Qualcomm NPUs get their own names.
+- **NVIDIA GPUs in TCC / compute-only mode** (invisible to DXGI) now get their own NVML rows instead
+  of disappearing or being taken for an NPU.
+- An all-zero bus address on a non-PCI iGPU (Snapdragon Adreno) is no longer printed.
+
+### Windows installer and build
+
+- **ARM64 Windows** (Snapdragon X, NVIDIA N1X): `install.ps1` builds a native ARM64 binary with
+  `vcvarsarm64` or MSYS2 `clang++`, so an ARM64 `nvml.dll` can be loaded. The source also
+  syntax-checks clean for `aarch64-w64-mingw32`.
+- The user PATH is read and written raw (`REG_EXPAND_SZ`), so entries like `%USERPROFILE%\...` are
+  no longer frozen; running programs are notified of the change.
+- The uninstaller no longer closes the PowerShell window in the one-line install (`return`, not
+  `exit`). TLS 1.2 is enabled and the PS 5.1 progress bar is off, so downloads are fast on old
+  Windows 10 builds.
+- `build.bat` links MinGW builds `-static`, like the installer.
+- 32-bit builds no longer shift past the width of the affinity mask.
+
+### Fixed — Linux
+
+- **xe power limits 8× too high** (Battlemage, Crescent Island; kernel 6.17 to 7.4-rc5, fixed by
+  6126421f7b24): a limit above 1.5× the board's rated maximum, or above 1 kW where that is hidden,
+  is shown as N/A with a note.
+- **xe temperature channels:** a reading of 0 °C or below is invalid and dropped (Battlemage
+  reports 0 for absent channels); the memory-controller sensor is shown from 7.4 only, where four
+  decode fixes landed.
+- **NVML field values:** one spare entry after the requested ones — drivers 580.178 and 595.91 can
+  write one past the count.
+
+### Names
+
+- GeForce RTX 4090 Ti (`2682`); `3041` is *VR NVL72 / NVL4* (pci.ids 2026.12.10).
+
+---
+
 ## [0.6.4] — 2026-11
 
 **More from AMD and NVIDIA, without root.**
